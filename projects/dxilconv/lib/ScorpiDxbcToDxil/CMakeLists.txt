@@ -4,6 +4,7 @@ set(SCORPI_DXBC_TO_DXIL_SOURCES
   ScorpiGeometryCapture.cpp
   ScorpiTypedBuffers.cpp
   ScorpiAtomic64.cpp
+  ScorpiWaveOps.cpp
 )
 
 add_dxilconv_project_library(ScorpiDxbcToDxil

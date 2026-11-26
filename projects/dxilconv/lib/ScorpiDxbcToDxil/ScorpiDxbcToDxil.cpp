@@ -6,6 +6,7 @@
 #include "ScorpiGeometryCapture.h"
 #include "ScorpiTypedBuffers.h"
 #include "ScorpiAtomic64.h"
+#include "ScorpiWaveOps.h"
 
 // The upstream converter headers use Windows anonymous aggregates and raw
 // object copying. Keep their diagnostics local; retain warnings for our code.
@@ -2382,7 +2383,12 @@ extern "C" int ScorpiLowerTypedBufferViewsWithSamplingPolicy(const void *code, s
     const bool trace = std::getenv("SCORPI_SHADER_TRACE") != nullptr;
     auto instructions = [&]() { size_t n = 0; for (const auto &f : *parsed.get()) for (const auto &b : f) n += b.size(); return n; };
     const size_t before = trace ? instructions() : 0;
-    if (!ScorpiLowerTypedBuffers(*dm, bindings, binding_count, metadata_space, self_offset, options, policy, policy_count))
+    // Share the existing module parse and leave ordinary wave operations native.
+    const bool lowered_waves = ScorpiLowerWaveOps(*dm);
+    const bool lowered_buffers = ScorpiLowerTypedBuffers(
+        *dm, bindings, binding_count, metadata_space, self_offset, options,
+        policy, policy_count);
+    if (!lowered_waves && !lowered_buffers)
       return SCORPI_DXBC_TO_DXIL_OK;
     if (trace) std::fprintf(stderr, "shader lowering options=%u requirements=%zu instructions_before=%zu instructions_after=%zu\n",
         options, policy_count, before, instructions());
