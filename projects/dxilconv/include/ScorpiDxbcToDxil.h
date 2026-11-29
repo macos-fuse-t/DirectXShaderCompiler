@@ -265,6 +265,23 @@ enum {
   SCORPI_FORCED_SAMPLE_GENERATED = 1,
   SCORPI_FORCED_SAMPLE_ALPHA_TO_COVERAGE = 2
 };
+
+SCORPI_DXBC_TO_DXIL_EXPORT int ScorpiCreateRasterReplayCaptureVertexShader(
+    const void *code, size_t size, uint32_t register_space, void **binary,
+    size_t *binary_size, char *error_message, size_t error_message_size);
+
+enum {
+  SCORPI_DEPTH_OUTPUT = 1,
+  SCORPI_DEPTH_EARLY = 2,
+  SCORPI_DEPTH_SAMPLE_FREQUENCY = 4,
+};
+SCORPI_DXBC_TO_DXIL_EXPORT int
+ScorpiInspectDepthRequirements(const void *code, size_t size, uint32_t *requirements);
+
+SCORPI_DXBC_TO_DXIL_EXPORT int
+ScorpiCreateDepthReplayPixelShader(const void *code, size_t size, uint32_t space,
+    uint32_t samples, uint32_t mask, uint32_t options, void **binary,
+    size_t *binary_size, char *error, size_t error_size);
 SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiCreateForcedSamplePixelShader(const void *code, size_t size,
     uint32_t register_space, uint32_t sample_count, uint32_t options, void **binary,
@@ -524,6 +541,7 @@ ScorpiLowerTextureLayouts(const void *code, size_t size, int split_msaa8,
 // Match a rasterizer producer retyped with ScorpiRetypeShaderOutputs.
 // Transport only flat FP32 varyings as integer bits; interpolation is unchanged.
 #define SCORPI_SHADER_FLAT_FLOAT_INPUT_BITS 128u
+#define SCORPI_SHADER_UNORM24_DEPTH 512u
 // The renderer has verified native 8-bit spatial border-filter precision on
 // this device. Enable the linear SampleLevel border-correction fast path.
 #define SCORPI_SHADER_NATIVE_LINEAR_BORDER 256u

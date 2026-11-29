@@ -1977,6 +1977,75 @@ bool RetypeFlatFloatInputs(DxilModule &dm) {
   return true;
 }
 
+bool QuantizeUnorm24Depth(DxilModule &dm) {
+  if (!dm.GetShaderModel()->IsPS()) return false;
+  unsigned depthID = UINT32_MAX;
+  for (auto &element : dm.GetOutputSignature().GetElements()) {
+    const auto kind = element->GetKind();
+    if (kind == SemanticKind::Depth || kind == SemanticKind::DepthLessEqual ||
+        kind == SemanticKind::DepthGreaterEqual) {
+      depthID = element->GetID();
+      // Rounding can cross the conservative-depth bound by half a D24 step.
+      element->Initialize("SV_Depth", CompType::getF32(), DXIL::InterpolationMode::Undefined,
+                          1, 1, Semantic::kUndefinedRow, Semantic::kUndefinedCol, depthID, {0});
+      element->SetKind(SemanticKind::Depth);
+    }
+  }
+  const auto quantize = [&](IRBuilder<> &b, Value *value) -> Value * {
+    auto f = [&](double x) { return ConstantFP::get(b.getFloatTy(), x); };
+    value = b.CreateSelect(b.CreateFCmpOGT(value, f(0)), value, f(0));
+    value = b.CreateSelect(b.CreateFCmpOLT(value, f(1)), value, f(1));
+    // Split x*(2^24-1) so the product cannot round away the half-step.
+    auto *scaled = b.CreateFMul(value, f(16777216));
+    auto *code = b.CreateFPToUI(scaled, b.getInt32Ty());
+    auto *fraction = b.CreateFSub(scaled, b.CreateUIToFP(code, b.getFloatTy()));
+    auto *delta = b.CreateFSub(fraction, value);
+    code = b.CreateAdd(code, b.CreateZExt(b.CreateFCmpOGE(delta, f(.5)), b.getInt32Ty()));
+    code = b.CreateSub(code, b.CreateZExt(b.CreateFCmpOLT(delta, f(-.5)), b.getInt32Ty()));
+    // For every nonzero 24-bit code, correctly rounded code/(2^24-1)
+    // is the next binary32 value above code/2^24. Keep transfers bit-exact.
+    auto *normalized = b.CreateFMul(b.CreateUIToFP(code, b.getFloatTy()), f(0x1p-24));
+    auto *bits = b.CreateAdd(b.CreateBitCast(normalized, b.getInt32Ty()),
+        b.CreateZExt(b.CreateICmpNE(code, b.getInt32(0)), b.getInt32Ty()));
+    return b.CreateBitCast(bits, b.getFloatTy());
+  };
+  if (depthID != UINT32_MAX) {
+    for (auto &function : *dm.GetModule()) for (auto &block : function)
+      for (auto &instruction : block)
+        if (auto *call = dyn_cast<CallInst>(&instruction))
+          if (Opcode(call) == OpCode::StoreOutput &&
+              call->getArgOperand(1) == ConstantInt::get(Type::getInt32Ty(function.getContext()), depthID)) {
+            IRBuilder<> b(call);
+            call->setArgOperand(4, quantize(b, call->getArgOperand(4)));
+          }
+    return true;
+  }
+  unsigned positionID = UINT32_MAX, row = 0;
+  for (const auto &element : dm.GetInputSignature().GetElements()) {
+    if (element->GetKind() == SemanticKind::Position) positionID = element->GetID();
+    if (element->IsAllocated()) row = std::max(row, element->GetStartRow() + element->GetRows());
+  }
+  if (positionID == UINT32_MAX) {
+    auto position = std::make_unique<DxilSignatureElement>(SigPointKind::PSIn);
+    position->Initialize("SV_Position", CompType::getF32(), DXIL::InterpolationMode::Linear, 1, 4, row, 0);
+    position->AppendSemanticIndex(0); position->SetKind(SemanticKind::Position);
+    positionID = dm.GetInputSignature().AppendElement(std::move(position));
+  }
+  auto depth = std::make_unique<DxilSignatureElement>(SigPointKind::PSOut);
+  depth->Initialize("SV_Depth", CompType::getF32(), DXIL::InterpolationMode::Undefined, 1, 1);
+  depth->AppendSemanticIndex(0); depth->SetKind(SemanticKind::Depth);
+  depthID = dm.GetOutputSignature().AppendElement(std::move(depth));
+  for (auto &block : *dm.GetEntryFunction())
+    if (auto *ret = dyn_cast<ReturnInst>(block.getTerminator())) {
+      IRBuilder<> b(ret);
+      auto *value = b.CreateCall(dm.GetOP()->GetOpFunc(OpCode::LoadInput, b.getFloatTy()),
+          {b.getInt32(unsigned(OpCode::LoadInput)), b.getInt32(positionID), b.getInt32(0), b.getInt8(2), UndefValue::get(b.getInt32Ty())});
+      b.CreateCall(dm.GetOP()->GetOpFunc(OpCode::StoreOutput, b.getFloatTy()),
+          {b.getInt32(unsigned(OpCode::StoreOutput)), b.getInt32(depthID), b.getInt32(0), b.getInt8(0), quantize(b, value)});
+    }
+  return true;
+}
+
 }
 
 bool ScorpiWidenMinimumPrecisionIO(DxilModule &dm) { return WidenMinimumPrecisionIO(dm); }
@@ -1992,6 +2061,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
   const bool preservedHalfRounding = PreserveHalfRoundingInputs(dm);
   const bool preservedMinimumNonfinite = PreserveMinimumPrecisionNonfiniteConstants(dm);
   const bool flatFloatInputs = (options & SCORPI_SHADER_FLAT_FLOAT_INPUT_BITS) && RetypeFlatFloatInputs(dm);
+  const bool unormDepth = (options & SCORPI_SHADER_UNORM24_DEPTH) && QuantizeUnorm24Depth(dm);
   const bool loweredDomainInputs = LowerDynamicDomainInputs(dm);
   std::vector<CallInst *> calls;
   std::vector<std::pair<CallInst *, ResourceKind>> samples;
@@ -2146,7 +2216,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
         }), textureLoads.end());
   }
   if (rawLoads.empty() && calls.empty() && samples.empty() && textureLoads.empty() && bufferLoads.empty() &&
-      nullBufferAccesses.empty() && appendStores.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || loweredDomainInputs || flushedMath || fixedTrig || loweredIntegerArithmetic;
+      nullBufferAccesses.empty() && appendStores.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || fixedTrig || loweredIntegerArithmetic;
   // Only statuses whose producers are replaced use our canonical 0/1 ABI.
   // Leave unrelated instructions' opaque statuses to the native converter.
   for(auto *check:feedbackChecks){

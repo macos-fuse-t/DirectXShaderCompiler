@@ -1241,7 +1241,7 @@ extern "C" int ScorpiCreateLogicOpShader(const void *code, size_t size,
 static int CreateRasterReplayShader(
     const void *code, size_t size, uint32_t register_space,
     uint32_t sample_count, uint32_t sample_mask, void **binary,
-    size_t *binary_size, char *error_message, size_t error_message_size, bool vertex, bool generated = false, bool geometry_link = false, bool attachments = false, bool alpha_to_coverage = false, uint32_t *requirements = nullptr, bool pixel_draw_ids = false, bool color_replay = false) {
+    size_t *binary_size, char *error_message, size_t error_message_size, bool vertex, bool generated = false, bool geometry_link = false, bool attachments = false, bool alpha_to_coverage = false, uint32_t *requirements = nullptr, bool pixel_draw_ids = false, bool color_replay = false, bool depth_replay = false, bool capture_vertex = false) {
   SetError(error_message, error_message_size, "");
   if (!binary || !binary_size) return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
   *binary = nullptr;
@@ -1264,8 +1264,9 @@ static int CreateRasterReplayShader(
     std::string error;
     if (!dxil || !(geometry_link ? scorpi::LowerGeometryPrimitiveId(*dxil, error)
         : (vertex || pixel_draw_ids) ? scorpi::PrepareRasterReplayDrawIds(*dxil, register_space, error)
-        : scorpi::PrepareRasterReplayPixelShader(*dxil, register_space, sample_count, sample_mask, error, generated, attachments, alpha_to_coverage, requirements, color_replay)))
+        : scorpi::PrepareRasterReplayPixelShader(*dxil, register_space, sample_count, sample_mask, error, generated, attachments, alpha_to_coverage, requirements, color_replay, depth_replay)))
       throw std::runtime_error(error.empty() ? "missing DXIL module" : error);
+    if (capture_vertex) scorpi::DemoteCaptureRouting(dxil->GetOutputSignature());
     // The replay transforms change signatures. Serialized ViewID state still
     // describes the source signature and cannot be reused for the new PSV.
     dxil->GetSerializedViewIdState().clear();
@@ -1315,6 +1316,51 @@ extern "C" int ScorpiCreateForcedSamplePixelShader(
   return CreateRasterReplayShader(code, size, space, samples, UINT32_MAX, binary,
       binary_size, error, error_size, false, (options & SCORPI_FORCED_SAMPLE_GENERATED) != 0,
       false, false, (options & SCORPI_FORCED_SAMPLE_ALPHA_TO_COVERAGE) != 0, nullptr, false, true);
+}
+
+extern "C" int ScorpiCreateDepthReplayPixelShader(
+    const void *code, size_t size, uint32_t space, uint32_t samples, uint32_t mask, uint32_t options,
+    void **binary, size_t *binary_size, char *error, size_t error_size) {
+  if (options & ~(SCORPI_FORCED_SAMPLE_GENERATED | SCORPI_FORCED_SAMPLE_ALPHA_TO_COVERAGE))
+    return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
+  return CreateRasterReplayShader(code, size, space, samples, mask, binary,
+      binary_size, error, error_size, false, (options & SCORPI_FORCED_SAMPLE_GENERATED) != 0,
+      false, false, (options & SCORPI_FORCED_SAMPLE_ALPHA_TO_COVERAGE) != 0, nullptr, false, true, true);
+}
+
+extern "C" int ScorpiInspectDepthRequirements(const void *code, size_t size, uint32_t *requirements) {
+  if (!code || !size || !requirements) return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
+  *requirements = 0;
+  try {
+    using namespace hlsl;
+    DxcMallocScope scope;
+    auto normalized = ConvertToDxilBinary(code, size, nullptr, 0);
+    auto *program = GetDxilProgramHeader(reinterpret_cast<const DxilContainerHeader *>(normalized.data()), DFCC_DXIL);
+    if (!program) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+    llvm::LLVMContext context;
+    auto buffer = llvm::MemoryBuffer::getMemBuffer(llvm::StringRef(GetDxilBitcodeData(program), GetDxilBitcodeSize(program)), "depth", false);
+    auto parsed = llvm::parseBitcodeFile(buffer->getMemBufferRef(), context);
+    if (!parsed) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+    auto *dm = DxilModule::TryGetDxilModule(parsed.get().get());
+    if (!dm || !dm->GetShaderModel()->IsPS()) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+    if (dm->m_ShaderFlags.GetForceEarlyDepthStencil()) *requirements |= SCORPI_DEPTH_EARLY;
+    for (const auto &e : dm->GetOutputSignature().GetElements())
+      if (e->IsAnyDepth()) *requirements |= SCORPI_DEPTH_OUTPUT;
+    for (const auto &e : dm->GetInputSignature().GetElements())
+      if (e->GetInterpolationMode()->IsAnySample()) *requirements |= SCORPI_DEPTH_SAMPLE_FREQUENCY;
+    for (const auto &f : *parsed.get()) for (const auto &block : f) for (const auto &i : block)
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&i))
+        if (call->getCalledFunction() && call->getCalledFunction()->getName().startswith("dx.op.sampleIndex"))
+          *requirements |= SCORPI_DEPTH_SAMPLE_FREQUENCY;
+    return SCORPI_DXBC_TO_DXIL_OK;
+  } catch (...) { return SCORPI_DXBC_TO_DXIL_CONVERSION_FAILED; }
+}
+
+extern "C" int ScorpiCreateRasterReplayCaptureVertexShader(
+    const void *code, size_t size, uint32_t space, void **binary,
+    size_t *binary_size, char *error, size_t error_size) {
+  return CreateRasterReplayShader(code,size,space,0,0,binary,binary_size,error,error_size,
+      true,false,false,false,false,nullptr,false,false,false,true);
 }
 
 extern "C" int ScorpiCreateRasterReplayVertexShader(
@@ -2362,7 +2408,7 @@ extern "C" int ScorpiLowerTypedBufferViewsWithSamplingPolicy(const void *code, s
   SetError(error, error_size, "");
   if (!binary || !binary_size || !code || !size || (!bindings && binding_count) ||
       (!policy && policy_count) ||
-      (options & ~(SCORPI_SHADER_NATIVE_TEXTURES | SCORPI_SHADER_NO_MINMAX_FILTERING | SCORPI_SHADER_BINDING_POLICY | SCORPI_SHADER_NATIVE_TYPED_BUFFERS | SCORPI_SHADER_TYPED_DIMENSIONS_ONLY | SCORPI_SHADER_FLUSH_FP32_COMPARISON_INPUTS | SCORPI_SHADER_FLUSH_FP32_ARITHMETIC | SCORPI_SHADER_FLAT_FLOAT_INPUT_BITS | SCORPI_SHADER_NATIVE_LINEAR_BORDER)))
+      (options & ~(SCORPI_SHADER_NATIVE_TEXTURES | SCORPI_SHADER_NO_MINMAX_FILTERING | SCORPI_SHADER_BINDING_POLICY | SCORPI_SHADER_NATIVE_TYPED_BUFFERS | SCORPI_SHADER_TYPED_DIMENSIONS_ONLY | SCORPI_SHADER_FLUSH_FP32_COMPARISON_INPUTS | SCORPI_SHADER_FLUSH_FP32_ARITHMETIC | SCORPI_SHADER_FLAT_FLOAT_INPUT_BITS | SCORPI_SHADER_NATIVE_LINEAR_BORDER | SCORPI_SHADER_UNORM24_DEPTH)))
     return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
   *binary = nullptr; *binary_size = 0;
   try {

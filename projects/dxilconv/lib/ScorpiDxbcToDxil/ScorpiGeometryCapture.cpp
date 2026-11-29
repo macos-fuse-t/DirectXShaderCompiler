@@ -18,6 +18,7 @@
 */
 // Isoline coordinate arithmetic below is adapted from the D3D11 reference tessellator.
 #include "ScorpiGeometryCapture.h"
+#include "ScorpiRasterReplay.h"
 #include "dxc/DXIL/DxilCBuffer.h"
 #include "dxc/DXIL/DxilModule.h"
 #include "dxc/DXIL/DxilOperations.h"
@@ -680,6 +681,10 @@ std::unique_ptr<llvm::Module> CreateGeometryCaptureModule(
     dm.SetGSInstanceCount(1);
     dm.SetActiveStreamMask(1);
   }
+  bool positionOnlyCapture = tessellated && capture;
+  if (capture) for (const auto &e : source.GetOutputSignature().GetElements())
+    positionOnlyCapture |= e->GetKind() == DXIL::SemanticKind::RenderTargetArrayIndex ||
+        e->GetKind() == DXIL::SemanticKind::ViewPortArrayIndex;
   auto copyElement = [&](DxilSignature &signature, const DxilSignatureElement &e) {
     auto result = signature.CreateElement();
     result->Initialize(e.GetName(), e.GetCompType(), *e.GetInterpolationMode(),
@@ -693,10 +698,11 @@ std::unique_ptr<llvm::Module> CreateGeometryCaptureModule(
     if (generated && e->GetKind() == DXIL::SemanticKind::PrimitiveID) continue;
     if (generated && !capture && e->GetOutputStream() != rasterizedStream) continue;
     if (capture) copyElement(dm.GetInputSignature(), *e);
-    if (!(tessellated && capture)) copyElement(dm.GetOutputSignature(), *e);
+    if (!positionOnlyCapture) copyElement(dm.GetOutputSignature(), *e);
   }
+  if (capture && !tessellated) DemoteCaptureRouting(dm.GetInputSignature());
   if (tessellated && capture) AddTessellationCaptureSignature(dm.GetInputSignature(),vertexStride/4);
-  if (tessellated && capture) {
+  if (positionOnlyCapture) {
     // The capture stage writes application attributes to the UAV, not to a
     // raster stage. Keep only position in its mesh output; forwarding the full
     // application signature needlessly consumes Metal's output attributes.
@@ -816,12 +822,12 @@ std::unique_ptr<llvm::Module> CreateGeometryCaptureModule(
         }
         if (generated && e->GetKind() == DXIL::SemanticKind::Position)
           value = b.CreateSelect(valid, value, ConstantFP::get(type, col == 3 ? 1.0 : 2.0));
-        if (!(tessellated && capture))
+        if (!positionOnlyCapture)
           call(OpCode::StoreOutput,type,{b.getInt32(id),b.getInt32(row),b.getInt8(col),value});
       }
       ++id;
     }
-    if(tessellated && capture) for(unsigned col=0;col<4;++col)
+    if(positionOnlyCapture) for(unsigned col=0;col<4;++col)
       call(OpCode::StoreOutput,b.getFloatTy(),{b.getInt32(0),b.getInt32(0),b.getInt8(col),
           ConstantFP::get(b.getFloatTy(),col==3?1.0:0.0)});
     if(capture)call(OpCode::EmitStream,b.getVoidTy(),{b.getInt8(0)});

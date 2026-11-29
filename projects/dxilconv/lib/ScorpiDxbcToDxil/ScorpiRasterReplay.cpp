@@ -20,6 +20,18 @@
 #include <vector>
 
 namespace scorpi {
+void DemoteCaptureRouting(hlsl::DxilSignature &signature) {
+  using namespace hlsl;
+  for (const auto &e : signature.GetElements()) {
+    const bool layer = e->GetKind() == DXIL::SemanticKind::RenderTargetArrayIndex;
+    if (!layer && e->GetKind() != DXIL::SemanticKind::ViewPortArrayIndex) continue;
+    auto mask = e->GetUsageMask();
+    e->Initialize(layer ? "SCORPI_CAPTURE_LAYER" : "SCORPI_CAPTURE_VIEWPORT",
+        e->GetCompType(), *e->GetInterpolationMode(), e->GetRows(), e->GetCols(),
+        e->GetStartRow(), e->GetStartCol(), e->GetID(), e->GetSemanticIndexVec());
+    e->SetKind(DXIL::SemanticKind::Arbitrary);e->SetUsageMask(mask);
+  }
+}
 namespace {
 using namespace llvm;
 using hlsl::DXIL::OpCode;
@@ -347,7 +359,7 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
                                     uint32_t registerSpace,
                                     uint32_t sampleCount, uint32_t sampleMask,
                                     std::string &error, bool generated, bool attachments, bool alphaToCoverage,
-                                    uint32_t *requirements, bool colorReplay) {
+                                    uint32_t *requirements, bool colorReplay, bool depthReplay) {
   using namespace llvm;
   using namespace hlsl;
   auto fail = [&](const char *why) {
@@ -356,7 +368,7 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
   };
   if (!dm.GetShaderModel()->IsPS() || !dm.GetEntryFunction())
     return fail("raster replay requires a pixel shader");
-  if (sampleCount != 1 && sampleCount != 4 && sampleCount != 8 && sampleCount != 16)
+  if (sampleCount != 1 && sampleCount != 4 && sampleCount != 8 && sampleCount != 16 && !(depthReplay && sampleCount == 2))
     return fail("raster replay requires 1, 4, 8 or 16 logical samples");
   sampleMask &= (1u << sampleCount) - 1u;
   unsigned alphaID = UINT32_MAX, alphaRow = 0;
@@ -423,7 +435,7 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
       originalCalls.push_back(call);
     }
 
-  if (colorReplay && sampleFrequency)
+  if (colorReplay && sampleFrequency && !depthReplay)
     return fail("forced-sample attachment replay requires a pixel-frequency shader");
   auto &ctx = entry->getContext();
   // Pixel-frequency UAV values cannot be independently recomputed for each
@@ -439,12 +451,17 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
   auto *f32 = Type::getFloatTy(ctx);
   IRBuilder<> b(&*entry->getEntryBlock().getFirstInsertionPt());
   std::vector<AllocaInst *> colorValues;
+  unsigned depthID = UINT32_MAX;
+  auto *depthValue = depthReplay ? b.CreateAlloca(f32, nullptr, "replay.depth") : nullptr;
+  if (depthValue) b.CreateStore(ConstantFP::get(f32, 0), depthValue);
   if (colorReplay) {
     for (unsigned i = 0; i < 32; ++i)
       colorValues.push_back(b.CreateAlloca(i32, nullptr, "replay.color"));
-    for (const auto &e : dm.GetOutputSignature().GetElements())
-      if (e->GetKind() != DXIL::SemanticKind::Target && e->GetKind() != DXIL::SemanticKind::Coverage)
-        return fail("forced-sample replay cannot export depth or stencil");
+    for (const auto &e : dm.GetOutputSignature().GetElements()) {
+      if (depthReplay && e->IsAnyDepth()) depthID = e->GetID();
+      else if (e->GetKind() != DXIL::SemanticKind::Target && e->GetKind() != DXIL::SemanticKind::Coverage)
+        return fail("color replay cannot export this system value");
+    }
   }
   auto *alpha = alphaToCoverage ? b.CreateAlloca(f32, nullptr, "scorpi.alpha") : nullptr;
   if (alpha) b.CreateStore(ConstantFP::get(f32, 1.0), alpha);
@@ -545,6 +562,23 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
     positionID = dm.GetInputSignature().AppendElement(std::move(position));
     ++nextRow;
   }
+  Value *renderLayer = b.getInt32(0), *viewportIndex = b.getInt32(0);
+  if (depthReplay) {
+    auto systemIndex = [&](DXIL::SemanticKind kind, const char *name) {
+      unsigned id = UINT32_MAX;
+      for (const auto &e : dm.GetInputSignature().GetElements())
+        if (e->GetKind() == kind) id = e->GetID();
+      if (id == UINT32_MAX) {
+        auto element = std::make_unique<DxilSignatureElement>(DXIL::SigPointKind::PSIn);
+        element->Initialize(name,CompType::getU32(),DXIL::InterpolationMode::Constant,1,1,nextRow++,0);
+        element->AppendSemanticIndex(0);element->SetKind(kind);
+        id=dm.GetInputSignature().AppendElement(std::move(element));
+      }
+      return opCall(OpCode::LoadInput,i32,{b.getInt32(id),b.getInt32(0),b.getInt8(0),UndefValue::get(i32)});
+    };
+    renderLayer=systemIndex(DXIL::SemanticKind::RenderTargetArrayIndex,"SV_RenderTargetArrayIndex");
+    viewportIndex=systemIndex(DXIL::SemanticKind::ViewPortArrayIndex,"SV_ViewportArrayIndex");
+  }
   if (generated || nativeCoverage) {
     if (rasterPrimitiveID == UINT32_MAX) {
       auto element = std::make_unique<DxilSignatureElement>(DXIL::SigPointKind::PSIn);
@@ -575,6 +609,13 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
       b.CreateAnd(b.CreateICmpULT(x, width), b.CreateICmpULT(y, height));
   auto *element =
       b.CreateAdd(baseElement, b.CreateAdd(b.CreateMul(y, width), x));
+  Value *rasterDepth = nullptr, *rasterDx = nullptr, *rasterDy = nullptr;
+  if (depthReplay) {
+    rasterDepth = opCall(OpCode::LoadInput, f32,
+        {b.getInt32(positionID), b.getInt32(0), b.getInt8(2), UndefValue::get(i32)});
+    rasterDx = opCall(OpCode::DerivCoarseX, f32, {rasterDepth});
+    rasterDy = opCall(OpCode::DerivCoarseY, f32, {rasterDepth});
+  }
   // Helper lanes outside the viewport read a safe element and remain inactive.
   auto *address = b.CreateMul(b.CreateSelect(inBounds, element, baseElement),
                               b.getInt32(4));
@@ -641,7 +682,7 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
     for (unsigned i = 0; i < sampleCount; ++i)
       offset = at.CreateSelect(
           at.CreateICmpEQ(index, at.getInt32(i)),
-          at.getInt32(static_cast<uint32_t>(sampleCount == 1 ? 0 : pattern[i][axis])), offset);
+          at.getInt32(static_cast<uint32_t>(sampleCount == 1 ? 0 : sampleCount == 2 ? (i ? -4 : 4) : pattern[i][axis])), offset);
     return offset;
   };
   Value *centroidSample = b.getInt32(0);
@@ -674,21 +715,21 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
         for (const auto &e : dm.GetInputSignature().GetElements())
           if (e->GetID() == id->getZExtValue()) {
             centroidLoad = e->GetInterpolationMode()->IsAnyCentroid();
-            centerLoad = colorReplay && !centroidLoad && e->GetKind() == DXIL::SemanticKind::Arbitrary &&
+            centerLoad = colorReplay && !centroidLoad && !e->GetInterpolationMode()->IsAnySample() && e->GetKind() == DXIL::SemanticKind::Arbitrary &&
                 e->GetInterpolationMode()->GetKind() != DXIL::InterpolationMode::Constant;
-            positionLoad = colorReplay && e->GetKind() == DXIL::SemanticKind::Position;
+            positionLoad = colorReplay && !sampleFrequency && e->GetKind() == DXIL::SemanticKind::Position;
             primitiveLoad = e->GetKind() == DXIL::SemanticKind::PrimitiveID;
           }
     }
     if ((attachments || colorReplay) && op == OpCode::RenderTargetGetSampleCount) {
-      call->replaceAllUsesWith(b.getInt32(colorReplay ? 1 : sampleCount));
+      call->replaceAllUsesWith(b.getInt32(colorReplay && !depthReplay ? 1 : sampleCount));
       call->eraseFromParent();
     } else if ((attachments || colorReplay) && op == OpCode::RenderTargetGetSamplePosition) {
       IRBuilder<> at(call);
       Value *position = UndefValue::get(call->getType());
       for (unsigned axis=0; axis<2; ++axis)
         position = at.CreateInsertValue(position,
-            at.CreateFMul(at.CreateSIToFP(colorReplay ? at.getInt32(0) : offsetAtSample(at,call->getArgOperand(1),axis),f32),
+            at.CreateFMul(at.CreateSIToFP(colorReplay && !depthReplay ? at.getInt32(0) : offsetAtSample(at,call->getArgOperand(1),axis),f32),
                 ConstantFP::get(f32,1.0/16)),axis);
       call->replaceAllUsesWith(position);
       call->eraseFromParent();
@@ -757,6 +798,10 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
         auto *row = dyn_cast<ConstantInt>(call->getArgOperand(2));
         auto *column = dyn_cast<ConstantInt>(call->getArgOperand(3));
         if (!id || !row || !column) return fail("dynamic output in forced-sample replay");
+        if (depthReplay && id->getZExtValue() == depthID) {
+          IRBuilder<> at(call);
+          at.CreateStore(call->getArgOperand(4), depthValue);
+        }
         for (const auto &e : dm.GetOutputSignature().GetElements())
           if (e->GetID() == id->getZExtValue() && e->GetKind() == DXIL::SemanticKind::Target) {
             if (row->getZExtValue() >= e->GetSemanticIndexVec().size() || column->getZExtValue() >= 4)
@@ -788,13 +833,27 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
       if (auto *ret = dyn_cast<ReturnInst>(block.getTerminator())) returns.push_back(ret);
     for (auto *ret : returns) {
       IRBuilder<> at(ret);
+      Value *finalCoverage = depthReplay ? at.CreateAnd(at.CreateLoad(outputCoverage), maskedCoverage) : at.getInt32(1);
       auto *valid = at.CreateAnd(at.CreateLoad(alive),
-          at.CreateICmpNE(at.CreateAnd(at.CreateLoad(outputCoverage), at.getInt32(1)), at.getInt32(0)));
+          at.CreateICmpNE(depthReplay ? finalCoverage : at.CreateAnd(at.CreateLoad(outputCoverage), at.getInt32(1)), at.getInt32(0)));
       // A forced-sample RTV has one output sample. Use a monotonic half-alpha
       // threshold, after PS effects/discard; explicit SV_Coverage disables A2C.
-      if (alpha) valid = at.CreateAnd(valid,
-          at.CreateFCmpOGE(at.CreateLoad(alpha), ConstantFP::get(f32, 0.5)));
-      auto *base = at.CreateMul(element, at.getInt32(132));
+      if (alpha) {
+        if (depthReplay) {
+          const unsigned order[8] = {0,4,2,6,1,5,3,7};
+          Value *mask = at.getInt32(0);
+          for (unsigned rank = 0; rank < sampleCount; ++rank) {
+            const unsigned sample = sampleCount == 8 ? order[rank] : sampleCount == 4 ? (rank % 2) * 2 + rank / 2 : rank;
+            mask = at.CreateOr(mask, at.CreateSelect(
+                at.CreateFCmpOGE(at.CreateLoad(alpha), ConstantFP::get(f32, (rank + .5) / sampleCount)),
+                at.getInt32(1u << sample), at.getInt32(0)));
+          }
+          finalCoverage = at.CreateAnd(finalCoverage, mask);
+        } else valid = at.CreateAnd(valid,
+            at.CreateFCmpOGE(at.CreateLoad(alpha), ConstantFP::get(f32, 0.5)));
+      }
+      auto *record = depthReplay && sampleFrequency ? at.CreateAdd(at.CreateMul(element, at.getInt32(sampleCount)), sample) : element;
+      auto *base = at.CreateMul(record, at.getInt32(depthReplay ? 160 : 132));
       auto store = [&](unsigned offset, Value *v0, Value *v1, Value *v2, Value *v3, unsigned mask) {
         auto *write = at.CreateCall(ops->GetOpFunc(OpCode::BufferStore, i32),
             {at.getInt32(unsigned(OpCode::BufferStore)), visibilityHandle,
@@ -806,7 +865,12 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
       for (unsigned target = 0; target < 8; ++target)
         store(4+target*16, at.CreateLoad(colorValues[target*4]), at.CreateLoad(colorValues[target*4+1]),
             at.CreateLoad(colorValues[target*4+2]), at.CreateLoad(colorValues[target*4+3]), 15);
-      store(0, at.getInt32(1), UndefValue::get(i32), UndefValue::get(i32), UndefValue::get(i32), 1);
+      if (depthReplay)
+        store(132, at.CreateBitCast(rasterDepth, i32), at.CreateBitCast(rasterDx, i32),
+              at.CreateBitCast(rasterDy, i32), at.CreateBitCast(at.CreateLoad(depthValue), i32), 15);
+      if (depthReplay)
+        store(148, renderLayer, viewportIndex, UndefValue::get(i32), UndefValue::get(i32), 3);
+      store(0, finalCoverage, UndefValue::get(i32), UndefValue::get(i32), UndefValue::get(i32), 1);
     }
   } else if (!attachments && earlyDepth) {
     // Insert before original shader work, so neither discard nor output
@@ -862,11 +926,13 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
           {at.getInt32(unsigned(OpCode::StoreOutput)),at.getInt32(coverageID),at.getInt32(0),at.getInt8(0),mask});
     }
   } else dm.GetOutputSignature().ClearElements();
+  if (depthReplay) dm.m_ShaderFlags.SetForceEarlyDepthStencil(false);
   DominatorTree dominators;
   dominators.recalculate(*entry);
   PromoteMemToReg({alive, outputCoverage}, dominators);
   if (alpha) PromoteMemToReg({alpha}, dominators);
   if (!colorValues.empty()) PromoteMemToReg(colorValues, dominators);
+  if (depthValue) PromoteMemToReg({depthValue}, dominators);
   dm.CollectShaderFlagsForModule();
   // DXIL rejects declarations left behind after replacing an intrinsic.
   for (auto it = module->begin(); it != module->end();) {

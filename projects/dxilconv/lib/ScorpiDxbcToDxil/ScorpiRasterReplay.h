@@ -6,8 +6,10 @@
 
 namespace hlsl {
 class DxilModule;
+class DxilSignature;
 }
 namespace scorpi {
+void DemoteCaptureRouting(hlsl::DxilSignature &signature);
 bool LowerPackedBlending(hlsl::DxilModule &module, uint32_t registerSpace,
     const ScorpiPackedBlendTarget *targets, size_t count, std::string &error);
 bool LowerLogicOp(hlsl::DxilModule &module, uint32_t registerSpace,
@@ -23,5 +25,6 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &module,
                                     uint32_t sampleCount, uint32_t sampleMask,
                                     std::string &error, bool generated = false,
                                     bool attachments = false, bool alphaToCoverage = false,
-                                    uint32_t *requirements = nullptr, bool colorReplay = false);
+                                    uint32_t *requirements = nullptr, bool colorReplay = false,
+                                    bool depthReplay = false);
 } // namespace scorpi
