@@ -1348,7 +1348,10 @@ static int CreateRasterReplayShader(
       throw std::runtime_error(error.empty() ? "missing DXIL module" : error);
     dxil->SetValidatorVersion(1, 8);
     if (capture_vertex) scorpi::DemoteCaptureRouting(dxil->GetOutputSignature());
-    if (dxil->GetShaderModel()->IsPS()) scorpi::DemoteCullDistance(dxil->GetInputSignature());
+    if (dxil->GetShaderModel()->IsPS()) {
+      scorpi::DemoteCullDistance(dxil->GetInputSignature());
+      scorpi::DemoteClipDistance(dxil->GetInputSignature());
+    }
     // The replay transforms change signatures. Serialized ViewID state still
     // describes the source signature and cannot be reused for the new PSV.
     dxil->GetSerializedViewIdState().clear();

@@ -21,16 +21,63 @@
 #include <vector>
 
 namespace scorpi {
-void DemoteCullDistance(hlsl::DxilSignature &signature) {
+static void DemoteDistance(hlsl::DxilSignature &signature,
+    hlsl::DXIL::SemanticKind kind, const char *name) {
   using namespace hlsl;
   for (const auto &e : signature.GetElements()) {
-    if (e->GetKind() != DXIL::SemanticKind::CullDistance) continue;
+    if (e->GetKind() != kind) continue;
     auto mask = e->GetUsageMask();
-    e->Initialize("SCORPI_CULL_DISTANCE", e->GetCompType(), *e->GetInterpolationMode(),
+    e->Initialize(name, e->GetCompType(), *e->GetInterpolationMode(),
         e->GetRows(), e->GetCols(), e->GetStartRow(), e->GetStartCol(),
         e->GetID(), e->GetSemanticIndexVec());
     e->SetKind(DXIL::SemanticKind::Arbitrary);
     e->SetUsageMask(mask);
+  }
+}
+void DemoteCullDistance(hlsl::DxilSignature &signature) {
+  DemoteDistance(signature, hlsl::DXIL::SemanticKind::CullDistance, "SCORPI_CULL_DISTANCE");
+}
+void DemoteClipDistance(hlsl::DxilSignature &signature) {
+  DemoteDistance(signature, hlsl::DXIL::SemanticKind::ClipDistance, "SCORPI_CLIP_DISTANCE");
+}
+void DuplicateClipDistanceOutputs(hlsl::DxilModule &dm) {
+  using namespace hlsl;
+  using namespace llvm;
+  auto &signature = dm.GetOutputSignature();
+  std::vector<const DxilSignatureElement *> clips;
+  unsigned nextRow = 0;
+  for (const auto &e : signature.GetElements()) {
+    if (e->IsAllocated()) nextRow = std::max(nextRow, unsigned(e->GetStartRow()) + e->GetRows());
+    if (e->GetKind() == DXIL::SemanticKind::ClipDistance) clips.push_back(e.get());
+  }
+  std::vector<std::pair<unsigned, unsigned>> aliases;
+  for (const auto *e : clips) {
+    auto alias = signature.CreateElement();
+    alias->Initialize("SCORPI_CLIP_DISTANCE", e->GetCompType(), *e->GetInterpolationMode(),
+        e->GetRows(), e->GetCols(), nextRow, 0,
+        DxilSignatureElement::kUndefinedID, e->GetSemanticIndexVec());
+    alias->SetKind(DXIL::SemanticKind::Arbitrary);
+    alias->SetUsageMask(e->GetUsageMask());
+    alias->SetOutputStream(e->GetOutputStream());
+    aliases.emplace_back(e->GetID(), signature.AppendElement(std::move(alias)));
+    nextRow += e->GetRows();
+  }
+  // Metal clip distances feed primitive setup, but fragment shaders consume
+  // ordinary varyings. Keep the native clipping output and forward identical
+  // values separately; demoting the clipping output would disable clipping.
+  std::vector<CallInst *> stores;
+  for (auto &function : *dm.GetModule()) for (auto &block : function) for (auto &inst : block)
+    if (auto *call = dyn_cast<CallInst>(&inst))
+      if (call->getCalledFunction() && call->getCalledFunction()->getName().startswith("dx.op.storeOutput"))
+        stores.push_back(call);
+  for (auto *store : stores) {
+    auto *id = dyn_cast<ConstantInt>(store->getArgOperand(1));
+    if (!id) continue;
+    for (const auto &alias : aliases) if (id->getZExtValue() == alias.first) {
+      auto *copy = cast<CallInst>(store->clone());
+      copy->setArgOperand(1, ConstantInt::get(id->getType(), alias.second));
+      copy->insertAfter(store);
+    }
   }
 }
 void DemoteCaptureRouting(hlsl::DxilSignature &signature) {

@@ -927,6 +927,7 @@ std::unique_ptr<llvm::Module> CreateGeometryCaptureModule(
   if(tessellated && capture && !discardCapture) call(OpCode::BufferStore,i32,{handle,tessellationBase,UndefValue::get(i32),b.getInt32(verticesPerPrimitive),
       UndefValue::get(i32),UndefValue::get(i32),UndefValue::get(i32),b.getInt8(1)});
   b.CreateRetVoid();
+  if (!capture && !tessellated) DuplicateClipDistanceOutputs(dm);
   dm.CollectShaderFlagsForModule();
   if(verifyModule(*module))return fail("invalid geometry capture IR");
   return module;
