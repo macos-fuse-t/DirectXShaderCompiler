@@ -847,6 +847,9 @@ public:
     b.SetInsertPoint(calculate);
     lod=b.CreateFAdd(lod,b.CreateBitCast(bias,b.getFloatTy()));
     lod=max(max(min(lod,b.CreateBitCast(maximum,b.getFloatTy())),b.CreateBitCast(minimum,b.getFloatTy())),accessMin);
+    // D3D samples with fixed-point LOD precision (at least 8 fraction bits).
+    // Use 16 bits so derivative noise cannot flip exact filter/mip boundaries.
+    lod=b.CreateFMul(unary(OpCode::Round_ne,b.CreateFMul(lod,f(65536))),f(1.0/65536));
     auto *filterLod=lod;
     lod=min(max(lod,f(0)),last);
     if(gather)lod=f(0);
@@ -1200,6 +1203,7 @@ public:
     // the resource's last mip only bounds which image is fetched. A one-mip
     // texture can still be minified and must not always use the mag filter.
     lod = max(lod, accessMinimum);
+    lod = b.CreateFMul(unary(OpCode::Round_ne,b.CreateFMul(lod,f(65536))),f(1.0/65536));
     auto *filterLod = lod;
     lod = min(max(lod, f(0)), lastMip);
     if(anisoSteps) {
@@ -1347,12 +1351,28 @@ public:
       b.CreateBr(after);
       b.SetInsertPoint(fallback);
     }
+    BasicBlock *interiorMipExit = nullptr;
+    Value *interiorMipResult = nullptr;
     if (customBorder) {
       // Ordinary interior samples keep native texture filtering. Check both
       // contributing mip footprints, including integer offsets and half-texel
       // edge blends. Anisotropic footprints retain the existing full fallback.
       Value *interior = b.CreateNot(otherFallback);
       interior = b.CreateAnd(interior,b.CreateICmpEQ(b.CreateAnd(state,b.getInt32(0x40)),b.getInt32(0)));
+      const bool nativePointMip = !gather && !comparison && !pixelCoordinates && elementType->isFloatTy();
+      if (nativePointMip) {
+        auto *image=b.CreateUIToFP(mip0,b.getFloatTy());
+        auto *bounded=b.CreateAnd(b.CreateFCmpOLE(b.CreateBitCast(minimum,b.getFloatTy()),image),
+            b.CreateFCmpOGE(b.CreateBitCast(maximum,b.getFloatTy()),image));
+        auto *modes=b.CreateAnd(state,b.getInt32(0x14));
+        auto *mixed=b.CreateOr(b.CreateICmpEQ(modes,b.getInt32(4)),b.CreateICmpEQ(modes,b.getInt32(16)));
+        auto *wrongFilter=b.CreateAnd(mixed,b.CreateAnd(b.CreateFCmpOGT(filterLod,f(0)),b.CreateICmpEQ(mip0,b.getInt32(0))));
+        interior=b.CreateAnd(interior,b.CreateOr(mipLinear,b.CreateAnd(bounded,b.CreateNot(wrongFilter))));
+      } else if (comparison && !gather) {
+        // Comparison has no explicit-LOD instruction at these shader models.
+        // Reconstruct point-mip footprints rather than using Metal's ties.
+        interior=b.CreateAnd(interior,b.CreateOr(mipLinear,b.CreateICmpEQ(b.CreateExtractValue(dims,3),b.getInt32(1))));
+      }
       for (unsigned mip = 0; mip < (gather ? 1u : 2u); ++mip) {
         auto *level = mip == 0 ? mip0 : b.CreateAdd(mip0,b.CreateZExt(useMip1,b.getInt32Ty()));
         auto *size = Call(b,OpCode::GetDimensions,b.getInt32Ty(),{texture,level});
@@ -1375,7 +1395,21 @@ public:
         interior=b.CreateAnd(interior,valid);
       }
       auto *edge = BasicBlock::Create(call->getContext(),"scorpi.sample.border",fn,after);
-      b.CreateCondBr(interior,normal,edge);
+      auto *selected = nativePointMip ? BasicBlock::Create(call->getContext(),"scorpi.sample.interior",fn,after) : normal;
+      b.CreateCondBr(interior,selected,edge);
+      if (nativePointMip) {
+        b.SetInsertPoint(selected);
+        interiorMipExit=BasicBlock::Create(call->getContext(),"scorpi.sample.interior.mip",fn,after);
+        b.CreateCondBr(mipLinear,normal,interiorMipExit);
+        b.SetInsertPoint(interiorMipExit);
+        // Preserve native spatial filtering but fetch D3D's selected integer
+        // mip. The sampler bias has already been consumed by LOD selection.
+        std::vector<Value *> args={texture,sampler};
+        for(unsigned i=3;i<10;++i)args.push_back(call->getArgOperand(i));
+        args.push_back(b.CreateFSub(b.CreateUIToFP(mip0,b.getFloatTy()),b.CreateBitCast(bias,b.getFloatTy())));
+        interiorMipResult=Call(b,OpCode::SampleLevel,elementType,args);
+        b.CreateBr(after);
+      }
       b.SetInsertPoint(edge);
     }
     Value *result = UndefValue::get(call->getType());
@@ -1534,6 +1568,10 @@ public:
       if (borderFilterExit) {
         IRBuilder<> filteredResult(borderFilterExit->getTerminator());
         phi->addIncoming(filteredResult.CreateExtractValue(borderFilterResult,c),borderFilterExit);
+      }
+      if (interiorMipExit) {
+        IRBuilder<> interiorResult(interiorMipExit->getTerminator());
+        phi->addIncoming(c==4?interiorResult.getInt32(1):interiorResult.CreateExtractValue(interiorMipResult,c),interiorMipExit);
       }
       assembled = merged.CreateInsertValue(assembled,phi,c);
     }
