@@ -2478,6 +2478,46 @@ extern "C" int ScorpiLowerTypedBufferViewsWithOptions(const void *code, size_t s
       metadata_space, self_offset, options, nullptr, 0, binary, binary_size, error, error_size);
 }
 
+static bool RemoveIgnoredEarlyDepthOutputs(hlsl::DxilModule &dm) {
+  using namespace hlsl;
+  using namespace llvm;
+  if (!dm.GetShaderModel()->IsPS() || !dm.m_ShaderFlags.GetForceEarlyDepthStencil()) return false;
+  auto &signature = dm.GetOutputSignature();
+  if (std::none_of(signature.GetElements().begin(), signature.GetElements().end(),
+      [](const std::unique_ptr<DxilSignatureElement> &element) { return element->IsAnyDepth(); })) return false;
+  // D3D11.3 16.12.1: forced early tests also perform the depth write before
+  // the PS. Shader depth exports are ignored, including conservative depth.
+  // Metal would otherwise apply the exported depth again after shader effects.
+  DxilSignature original(signature);
+  signature.ClearElements();
+  std::vector<unsigned> remap(original.GetElements().size(), UINT_MAX);
+  for (const auto &element : original.GetElements()) {
+    if (element->IsAnyDepth()) continue;
+    auto copy = signature.CreateElement();
+    copy->Initialize(element->GetName(), element->GetCompType(), *element->GetInterpolationMode(),
+        element->GetRows(), element->GetCols(), element->GetStartRow(), element->GetStartCol(),
+        DxilSignatureElement::kUndefinedID, element->GetSemanticIndexVec());
+    copy->SetKind(element->GetKind());
+    copy->SetUsageMask(element->GetUsageMask());
+    copy->SetDynIdxCompMask(element->GetDynIdxCompMask());
+    copy->SetOutputStream(element->GetOutputStream());
+    remap.at(element->GetID()) = signature.AppendElement(std::move(copy));
+  }
+  std::vector<CallInst *> stores;
+  for (auto &function : *dm.GetModule()) for (auto &block : function) for (auto &instruction : block)
+    if (auto *call = dyn_cast<CallInst>(&instruction))
+      if (call->getCalledFunction() && call->getCalledFunction()->getName().startswith("dx.op.storeOutput.")) stores.push_back(call);
+  for (auto *store : stores) {
+    auto *id = dyn_cast<ConstantInt>(store->getArgOperand(1));
+    if (!id || id->getZExtValue() >= remap.size()) throw std::runtime_error("invalid early-depth output signature ID");
+    const unsigned mapped = remap[id->getZExtValue()];
+    if (mapped == UINT_MAX) store->eraseFromParent();
+    else store->setArgOperand(1, ConstantInt::get(id->getType(), mapped));
+  }
+  dm.GetSerializedViewIdState().clear();
+  return true;
+}
+
 extern "C" int ScorpiLowerTypedBufferViewsWithSamplingPolicy(const void *code, size_t size,
     const ScorpiTypedBufferBinding *bindings, size_t binding_count,
     uint32_t metadata_space, uint32_t self_offset, uint32_t options,
@@ -2512,6 +2552,7 @@ extern "C" int ScorpiLowerTypedBufferViewsWithSamplingPolicy(const void *code, s
     const bool lowered_buffers = ScorpiLowerTypedBuffers(
         *dm, bindings, binding_count, metadata_space, self_offset, options,
         policy, policy_count);
+    const bool removed_early_depth = RemoveIgnoredEarlyDepthOutputs(*dm);
     // D3D hardware treats pow2 partitioning as integer. Any power-of-two
     // rounding requested by the application is already in its hull shader.
     using hlsl::DXIL::TessellatorPartitioning;
@@ -2519,7 +2560,7 @@ extern "C" int ScorpiLowerTypedBufferViewsWithSamplingPolicy(const void *code, s
         dm->GetTessellatorPartitioning() == TessellatorPartitioning::Pow2;
     if (integer_partition)
       dm->SetTessellatorPartitioning(TessellatorPartitioning::Integer);
-    if (!lowered_waves && !lowered_buffers && !integer_partition)
+    if (!lowered_waves && !lowered_buffers && !integer_partition && !removed_early_depth)
       return SCORPI_DXBC_TO_DXIL_OK;
     if (trace) std::fprintf(stderr, "shader lowering options=%u requirements=%zu instructions_before=%zu instructions_after=%zu\n",
         options, policy_count, before, instructions());
