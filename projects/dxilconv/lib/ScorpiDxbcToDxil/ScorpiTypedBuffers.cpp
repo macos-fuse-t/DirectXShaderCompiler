@@ -2062,6 +2062,19 @@ bool QuantizeUnorm24Depth(DxilModule &dm, bool defer) {
 
 bool ScorpiWidenMinimumPrecisionIO(DxilModule &dm) { return WidenMinimumPrecisionIO(dm); }
 
+bool ScorpiHasTypedUavStores(DxilModule &dm) {
+  for (auto &function : *dm.GetModule()) for (auto &block : function) for (auto &instruction : block) {
+    auto *call = dyn_cast<CallInst>(&instruction);
+    const auto op = Opcode(call);
+    if (op == OpCode::TextureStore || op == OpCode::TextureStoreSample) return true;
+    if (op == OpCode::BufferStore) {
+      std::set<Value *> seen;
+      if (Kind(call->getArgOperand(1), dm, seen) == ResourceKind::TypedBuffer) return true;
+    }
+  }
+  return false;
+}
+
 bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bindings,
     size_t count, uint32_t space, uint32_t selfOffset, uint32_t options,
     const ScorpiSamplingRequirement *policy, size_t policyCount) {

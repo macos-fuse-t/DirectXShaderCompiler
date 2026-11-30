@@ -1,6 +1,7 @@
 #include "ScorpiRasterReplay.h"
 #include "dxc/DXIL/DxilCBuffer.h"
 #include "dxc/DXIL/DxilModule.h"
+#include "dxc/DXIL/DxilFunctionProps.h"
 #include "dxc/DXIL/DxilOperations.h"
 #include "dxc/DXIL/DxilResource.h"
 #include "dxc/DXIL/DxilResourceBinding.h"
@@ -79,6 +80,50 @@ void PredicateWrite(CallInst *call, Value *active) {
   }
 }
 } // namespace
+
+bool PreservePixelDiscardWrites(hlsl::DxilModule &dm) {
+  using namespace llvm;
+  using namespace hlsl;
+  if (!dm.GetShaderModel()->IsPS() || !dm.GetEntryFunction()) return false;
+  auto *entry = dm.GetEntryFunction();
+  std::vector<std::pair<CallInst *, OpCode>> operations;
+  bool discards = false, writes = false;
+  for (auto &block : *entry) for (auto &instruction : block) {
+    auto *call = dyn_cast<CallInst>(&instruction);
+    if (!call || !call->getCalledFunction() || !call->getNumArgOperands() ||
+        !call->getCalledFunction()->getName().startswith("dx.op.")) continue;
+    auto *opcode = dyn_cast<ConstantInt>(call->getArgOperand(0));
+    if (!opcode) continue;
+    const auto op = static_cast<OpCode>(opcode->getZExtValue());
+    if (op == OpCode::Discard) {
+      auto *condition = dyn_cast<ConstantInt>(call->getArgOperand(1));
+      if (condition && condition->isZero()) continue;
+      discards = true;
+    } else if (IsWrite(op)) writes = true;
+    else continue;
+    operations.emplace_back(call, op);
+  }
+  if (!discards || !writes) return false;
+  IRBuilder<> start(&*entry->getEntryBlock().getFirstInsertionPt());
+  auto *alive = start.CreateAlloca(start.getInt1Ty(), nullptr, "scorpi.pixel.alive");
+  start.CreateStore(start.getTrue(), alive);
+  // D3D11.3 16.13: effects before discard remain visible, effects afterwards
+  // must be suppressed. Native sample-frequency discard alone does not guard
+  // UAV writes reliably. Keep helper execution and derivatives intact, and
+  // predicate only the effects, including atomics and append counters.
+  for (const auto &operation : operations) {
+    auto *call = operation.first;
+    IRBuilder<> at(call);
+    if (operation.second == OpCode::Discard)
+      at.CreateStore(at.CreateAnd(at.CreateLoad(alive),
+          at.CreateNot(call->getArgOperand(1))), alive);
+    else PredicateWrite(call, at.CreateLoad(alive));
+  }
+  DominatorTree dominators;
+  dominators.recalculate(*entry);
+  PromoteMemToReg({alive}, dominators);
+  return true;
+}
 
 bool LowerAlphaToCoverage(hlsl::DxilModule &dm, uint32_t samples,
                          std::string &error, bool &changed) {
@@ -940,7 +985,10 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
           {at.getInt32(unsigned(OpCode::StoreOutput)),at.getInt32(coverageID),at.getInt32(0),at.getInt8(0),mask});
     }
   } else dm.GetOutputSignature().ClearElements();
-  if (depthReplay) dm.m_ShaderFlags.SetForceEarlyDepthStencil(false);
+  if (depthReplay) {
+    dm.m_ShaderFlags.SetForceEarlyDepthStencil(false);
+    dm.GetDxilFunctionProps(entry).ShaderProps.PS.EarlyDepthStencil = false;
+  }
   DominatorTree dominators;
   dominators.recalculate(*entry);
   PromoteMemToReg({alive, outputCoverage}, dominators);

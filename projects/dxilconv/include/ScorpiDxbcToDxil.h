@@ -282,6 +282,7 @@ enum {
   SCORPI_DEPTH_OUTPUT = 1,
   SCORPI_DEPTH_EARLY = 2,
   SCORPI_DEPTH_SAMPLE_FREQUENCY = 4,
+  SCORPI_DEPTH_TEXTURE_STORES = 8,
 };
 SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiInspectDepthRequirements(const void *code, size_t size, uint32_t *requirements);

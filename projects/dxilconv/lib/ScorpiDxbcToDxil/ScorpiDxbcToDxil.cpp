@@ -1337,7 +1337,10 @@ static int CreateRasterReplayShader(
     if (!parsed) throw std::runtime_error("invalid replay shader bitcode");
     auto *dxil = hlsl::DxilModule::TryGetDxilModule(parsed.get().get());
     std::string error;
-    if (dxil && no_depth_stencil) dxil->m_ShaderFlags.SetForceEarlyDepthStencil(false);
+    if (dxil && no_depth_stencil) {
+      dxil->m_ShaderFlags.SetForceEarlyDepthStencil(false);
+      dxil->GetDxilFunctionProps(dxil->GetEntryFunction()).ShaderProps.PS.EarlyDepthStencil = false;
+    }
     if (!dxil || !(geometry_link ? scorpi::LowerGeometryPrimitiveId(*dxil, error)
         : (vertex || pixel_draw_ids) ? scorpi::PrepareRasterReplayDrawIds(*dxil, register_space, error)
         : scorpi::PrepareRasterReplayPixelShader(*dxil, register_space, sample_count, sample_mask, error, generated, attachments, (sample_options & SCORPI_MSAA8_ALPHA_TO_COVERAGE) != 0, requirements, color_replay, depth_replay,
@@ -1422,6 +1425,7 @@ extern "C" int ScorpiInspectDepthRequirements(const void *code, size_t size, uin
     auto *dm = DxilModule::TryGetDxilModule(parsed.get().get());
     if (!dm || !dm->GetShaderModel()->IsPS()) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
     if (dm->m_ShaderFlags.GetForceEarlyDepthStencil()) *requirements |= SCORPI_DEPTH_EARLY;
+    if (ScorpiHasTypedUavStores(*dm)) *requirements |= SCORPI_DEPTH_TEXTURE_STORES;
     for (const auto &e : dm->GetOutputSignature().GetElements())
       if (e->IsAnyDepth()) *requirements |= SCORPI_DEPTH_OUTPUT;
     for (const auto &e : dm->GetInputSignature().GetElements())
@@ -2553,6 +2557,7 @@ extern "C" int ScorpiLowerTypedBufferViewsWithSamplingPolicy(const void *code, s
         *dm, bindings, binding_count, metadata_space, self_offset, options,
         policy, policy_count);
     const bool removed_early_depth = RemoveIgnoredEarlyDepthOutputs(*dm);
+    const bool preserved_discard_writes = scorpi::PreservePixelDiscardWrites(*dm);
     // D3D hardware treats pow2 partitioning as integer. Any power-of-two
     // rounding requested by the application is already in its hull shader.
     using hlsl::DXIL::TessellatorPartitioning;
@@ -2560,7 +2565,7 @@ extern "C" int ScorpiLowerTypedBufferViewsWithSamplingPolicy(const void *code, s
         dm->GetTessellatorPartitioning() == TessellatorPartitioning::Pow2;
     if (integer_partition)
       dm->SetTessellatorPartitioning(TessellatorPartitioning::Integer);
-    if (!lowered_waves && !lowered_buffers && !integer_partition && !removed_early_depth)
+    if (!lowered_waves && !lowered_buffers && !integer_partition && !removed_early_depth && !preserved_discard_writes)
       return SCORPI_DXBC_TO_DXIL_OK;
     if (trace) std::fprintf(stderr, "shader lowering options=%u requirements=%zu instructions_before=%zu instructions_after=%zu\n",
         options, policy_count, before, instructions());
