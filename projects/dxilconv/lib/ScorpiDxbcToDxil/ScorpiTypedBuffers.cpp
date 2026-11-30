@@ -744,14 +744,18 @@ public:
     std::vector<User*> originalUsers(call->user_begin(),call->user_end());
     const auto opcode=Opcode(call);
     const bool implicit=Implicit(opcode),gather=Gather(opcode),comparison=Comparison(opcode);
+    // Keep the exact gradient and comparison paths. Resource and sampler
+    // fallbacks use their original cube footprint without a second mip selection.
+    const bool seams = !gather && (opcode == OpCode::SampleGrad || comparison) &&
+        call->getType()->getStructElementType(0)->isFloatTy();
     auto *texture=call->getArgOperand(1),*sampler=call->getArgOperand(2);
     auto *state=Word(sampler,2),*minimum=Word(sampler,5),*maximum=Word(sampler,3),*bias=Word(sampler,4);
     auto *resourceMinimum=Word(texture,4),*mapping=Word(texture,5);
-    // Metal's comparison-cube corner ordering differs from D3D when one of
-    // the contributing faces is unmapped. Retain only that required fallback.
+    // Cube sampling needs D3D's face and mip rules as well as sparse
+    // residency and explicit LOD clamps.
     const bool comparisonSample = opcode == OpCode::SampleCmp || opcode == OpCode::SampleCmpLevelZero;
     const bool preciseClamp = NeedsClampPrecision(call);
-    const bool nativeColor = !preciseClamp && !comparisonSample && !minmaxFiltering && isa<ConstantInt>(resourceMinimum) && cast<ConstantInt>(resourceMinimum)->isZero();
+    const bool nativeColor = !seams && !preciseClamp && !comparisonSample && !minmaxFiltering && isa<ConstantInt>(resourceMinimum) && cast<ConstantInt>(resourceMinimum)->isZero();
     auto *low=Word(texture,2),*high=Word(texture,3);
     auto *fn=call->getParent()->getParent();auto *point=PointSampler(fn);
     auto *footprintAnchor=call->getPrevNode();
@@ -816,9 +820,30 @@ public:
     if(gather)empty=b.CreateOr(empty,b.CreateFCmpOGE(accessMin,f(1)));
     Value *precision = b.getFalse();
     if (preciseClamp) { auto *scaled=b.CreateFMul(accessMin,f(16)); precision=b.CreateAnd(b.CreateFCmpOGT(accessMin,f(0)),b.CreateFCmpONE(scaled,unary(OpCode::Round_ni,scaled))); }
-    b.CreateCondBr(b.CreateOr(precision,b.CreateOr(b.CreateAnd(ordinary,b.CreateOr(b.CreateFCmpOGT(resMin,f(0)),b.CreateICmpNE(Word(texture,0),b.getInt32(0)))),minmaxFiltering?b.CreateICmpNE(b.CreateAnd(state,b.getInt32(0x100)),b.getInt32(0)):b.getFalse())),reduce,normal);
-    SinkFootprint(footprint,reduce);
-    b.SetInsertPoint(reduce);
+    auto *otherFallback=b.CreateOr(precision,b.CreateOr(b.CreateAnd(ordinary,b.CreateOr(b.CreateFCmpOGT(resMin,f(0)),b.CreateICmpNE(Word(texture,0),b.getInt32(0)))),minmaxFiltering?b.CreateICmpNE(b.CreateAnd(state,b.getInt32(0x100)),b.getInt32(0)):b.getFalse()));
+    if(seams&&comparison){
+      auto *modes=b.CreateAnd(state,b.getInt32(0x14));
+      auto *mixed=b.CreateOr(b.CreateICmpEQ(modes,b.getInt32(4)),b.CreateICmpEQ(modes,b.getInt32(16)));
+      otherFallback=b.CreateOr(otherFallback,b.CreateOr(mixed,b.CreateOr(b.CreateICmpNE(bias,b.getInt32(0)),b.CreateICmpUGT(b.CreateExtractValue(viewDims,3),b.getInt32(1)))));
+    }
+    Value *tie=b.getFalse();
+    auto *calculate=reduce;
+    if(seams){
+      // Metal's cube face tie order differs from D3D's Z/Y/X order. Its
+      // linear edge/corner rules also depend on guest addressing modes.
+      // Single-mip point interiors skip projection/LOD work; linear interiors retain
+      // native filtering after checking their widest contributing footprint.
+      auto *ax=unary(OpCode::FAbs,d[0]),*ay=unary(OpCode::FAbs,d[1]),*az=unary(OpCode::FAbs,d[2]);
+      auto *major=max(ax,max(ay,az));
+      auto *x=b.CreateFCmpOEQ(ax,major),*y=b.CreateFCmpOEQ(ay,major),*z=b.CreateFCmpOEQ(az,major);
+      tie=b.CreateOr(b.CreateAnd(x,b.CreateOr(y,z)),b.CreateAnd(y,z));
+      auto *mayLinear=b.CreateICmpNE(b.CreateAnd(state,b.getInt32(0x14)),b.getInt32(0));
+      auto *mipChain=b.CreateICmpUGT(b.CreateExtractValue(viewDims,3),b.getInt32(1));
+      calculate=BasicBlock::Create(call->getContext(),"scorpi.cube.footprint",fn,reduce);
+      b.CreateCondBr(b.CreateOr(otherFallback,b.CreateOr(mipChain,b.CreateOr(mayLinear,tie))),calculate,normal);
+    }else b.CreateCondBr(otherFallback,calculate,normal);
+    SinkFootprint(footprint,calculate);
+    b.SetInsertPoint(calculate);
     lod=b.CreateFAdd(lod,b.CreateBitCast(bias,b.getFloatTy()));
     lod=max(max(min(lod,b.CreateBitCast(maximum,b.getFloatTy())),b.CreateBitCast(minimum,b.getFloatTy())),accessMin);
     auto *filterLod=lod;
@@ -830,13 +855,37 @@ public:
     auto *base=unary(OpCode::Round_ni,lod);auto *mf=b.CreateSelect(mipLinear,b.CreateFSub(lod,base),f(0));
     auto *mip0=b.CreateFPToUI(b.CreateSelect(mipLinear,base,unary(OpCode::Round_ni,b.CreateFAdd(lod,f(.5)))),b.getInt32Ty());
     auto *more=b.CreateFCmpOGT(mf,f(0));
+    if(seams){
+      auto *coarse=b.CreateAdd(mip0,b.CreateZExt(more,b.getInt32Ty()));
+      auto *size=Call(b,OpCode::GetDimensions,b.getInt32Ty(),{texture,coarse});
+      auto *n=b.CreateUIToFP(b.CreateExtractValue(size,0),b.getFloatTy());
+      Value *edge=b.getFalse();
+      for(unsigned a=0;a<2;++a){auto *u=b.CreateFMul(uv[a],n);edge=b.CreateOr(edge,b.CreateOr(b.CreateFCmpOLT(u,f(.5)),b.CreateFCmpOGT(u,b.CreateFSub(n,f(.5)))));}
+      auto *adapt=b.CreateOr(b.CreateAnd(linear,edge),b.CreateAnd(b.CreateNot(linear),tie));
+      if(!comparison){
+        // Integer native reads must not be moved back between mip levels by
+        // sampler clamps. Mixed min/mag modes also require the footprint
+        // path when minification fetches image 0 (native level 0 uses mag).
+        auto *first=b.CreateUIToFP(mip0,b.getFloatTy()),*lastImage=b.CreateUIToFP(coarse,b.getFloatTy());
+        auto *bounded=b.CreateAnd(b.CreateFCmpOLE(b.CreateBitCast(minimum,b.getFloatTy()),first),b.CreateFCmpOGE(b.CreateBitCast(maximum,b.getFloatTy()),lastImage));
+        auto *modes=b.CreateAnd(state,b.getInt32(0x14));
+        auto *mixed=b.CreateOr(b.CreateICmpEQ(modes,b.getInt32(4)),b.CreateICmpEQ(modes,b.getInt32(16)));
+        auto *image0=b.CreateAnd(mixed,b.CreateAnd(b.CreateFCmpOGT(filterLod,f(0)),b.CreateICmpEQ(mip0,b.getInt32(0))));
+        adapt=b.CreateOr(adapt,b.CreateOr(b.CreateNot(bounded),image0));
+      }
+      b.CreateCondBr(b.CreateOr(otherFallback,adapt),reduce,normal);
+      b.SetInsertPoint(reduce);
+    }
     auto *element=call->getType()->getStructElementType(0);
     auto combine=[&](Value *a,Value *z)->Value*{return b.CreateSelect(isMin,Call(b,OpCode::FMin,element,{a,z}),Call(b,OpCode::FMax,element,{a,z}));};
     Value *result=UndefValue::get(call->getType());
     for(unsigned m=0;m<(gather?1u:2u);++m){
       auto *level=m?b.CreateAdd(mip0,b.CreateZExt(more,b.getInt32Ty())):mip0;
       auto *size=Call(b,OpCode::GetDimensions,b.getInt32Ty(),{texture,level});auto *n=b.CreateUIToFP(b.CreateExtractValue(size,0),b.getFloatTy());
-      Value *start[2],*fraction[2];for(unsigned a=0;a<2;++a){auto *coord=b.CreateFSub(b.CreateFMul(uv[a],n),b.CreateSelect(linear,f(.5),f(0)));start[a]=unary(OpCode::Round_ni,coord);fraction[a]=b.CreateSelect(linear,b.CreateFSub(coord,start[a]),f(0));}
+      Value *start[2],*fraction[2];for(unsigned a=0;a<2;++a){auto *coord=b.CreateFSub(b.CreateFMul(uv[a],n),b.CreateSelect(linear,f(.5),f(0)));start[a]=unary(OpCode::Round_ni,coord);fraction[a]=b.CreateSelect(linear,b.CreateFSub(coord,start[a]),f(0));
+        // Point sampling clamps to the selected primary face. Only linear
+        // footprints spill into adjacent faces.
+        start[a]=b.CreateSelect(linear,start[a],min(max(start[a],f(0)),b.CreateFSub(n,f(1))));}
       // Read exact texel centers through a private point sampler. Guest
       // addressing, mip bias and clamps must not be applied a second time.
       auto sample=[&](Value *sampleFace,Value **dir)->Value*{
@@ -895,13 +944,40 @@ public:
     b.CreateBr(after);
     b.SetInsertPoint(reducedExit->getTerminator());
     IRBuilder<> normalResult(normal->getTerminator()),merged(&*after->begin());Value *assembled=UndefValue::get(call->getType());
+    Value *native=call;auto *nativeExit=normal;
+    if(seams&&!comparison){
+      // Native cube gradients and fractional LOD precision differ from D3D.
+      // Keep each interior mip's filtering in the texture unit and blend the
+      // two integer levels ourselves. Point/whole-LOD reads issue one sample.
+      auto phi=[&](Value *value,Value *fast,const char *name){auto *p=PHINode::Create(value->getType(),2,name,&normal->front());p->addIncoming(fast,present);p->addIncoming(value,calculate);return p;};
+      auto *level=phi(mip0,b.getInt32(0),"scorpi.cube.native.level");
+      auto *fraction=phi(mf,f(0),"scorpi.cube.native.fraction");
+      auto *next=phi(more,b.getFalse(),"scorpi.cube.native.more");
+      // LOD selection already included sampler bias. Cancel the bias that
+      // the native SampleLevel lowering applies to these integer mip reads.
+      auto sample=[&](IRBuilder<> &builder,Value *image){return Call(builder,OpCode::SampleLevel,b.getFloatTy(),
+          {texture,sampler,d[0],d[1],d[2],kind==ResourceKind::TextureCubeArray?call->getArgOperand(6):UndefValue::get(b.getFloatTy()),
+           UndefValue::get(b.getInt32Ty()),UndefValue::get(b.getInt32Ty()),UndefValue::get(b.getInt32Ty()),builder.CreateFSub(builder.CreateUIToFP(image,b.getFloatTy()),builder.CreateBitCast(bias,b.getFloatTy()))});};
+      auto *first=sample(normalResult,level);
+      auto *second=BasicBlock::Create(call->getContext(),"scorpi.cube.native.mip1",fn,after);
+      nativeExit=BasicBlock::Create(call->getContext(),"scorpi.cube.native.filtered",fn,after);
+      normal->getTerminator()->eraseFromParent();IRBuilder<> start(normal);start.CreateCondBr(next,second,nativeExit);
+      normalResult.SetInsertPoint(normal->getTerminator());
+      IRBuilder<> blend(second);auto *last=sample(blend,blend.CreateAdd(level,blend.getInt32(1)));
+      Value *values[4];for(unsigned c=0;c<4;++c)values[c]=blend.CreateFAdd(blend.CreateFMul(blend.CreateExtractValue(first,c),blend.CreateFSub(f(1),fraction)),blend.CreateFMul(blend.CreateExtractValue(last,c),fraction));
+      blend.CreateBr(nativeExit);IRBuilder<> joined(nativeExit);PHINode *components[4];
+      for(unsigned c=0;c<4;++c){components[c]=joined.CreatePHI(b.getFloatTy(),2);components[c]->addIncoming(normalResult.CreateExtractValue(first,c),normal);components[c]->addIncoming(values[c],second);}
+      native=UndefValue::get(call->getType());for(unsigned c=0;c<4;++c)native=joined.CreateInsertValue(native,components[c],c);native=joined.CreateInsertValue(native,joined.getInt32(1),4);joined.CreateBr(after);
+      normalResult.SetInsertPoint(nativeExit->getTerminator());
+    }
     Value *normalEmptyComparison = comparison ? emptyValue(normalResult,0) : nullptr;
     for(unsigned c=0;c<5;++c){auto *type=call->getType()->getStructElementType(c);auto *phi=PHINode::Create(type,3,"scorpi.cube.component",&*after->begin());
       Value *normalValue=normalResult.getInt32(1);
       if(c<4){auto *defaultValue=comparison?normalEmptyComparison:emptyValue(normalResult,c);
-        normalValue=normalResult.CreateSelect(empty,defaultValue,normalResult.CreateExtractValue(call,c));}
-      phi->addIncoming(normalValue,normal);phi->addIncoming(c==4?b.CreateSelect(empty,b.getInt32(1),b.CreateExtractValue(result,c)):b.CreateExtractValue(result,c),reducedExit);phi->addIncoming(c==4?static_cast<Value*>(b.getInt32(1)):Constant::getNullValue(type),missing);assembled=merged.CreateInsertValue(assembled,phi,c);}
+        normalValue=normalResult.CreateSelect(empty,defaultValue,normalResult.CreateExtractValue(native,c));}
+      phi->addIncoming(normalValue,nativeExit);phi->addIncoming(c==4?b.CreateSelect(empty,b.getInt32(1),b.CreateExtractValue(result,c)):b.CreateExtractValue(result,c),reducedExit);phi->addIncoming(c==4?static_cast<Value*>(b.getInt32(1)):Constant::getNullValue(type),missing);assembled=merged.CreateInsertValue(assembled,phi,c);}
     for(auto *user:originalUsers)user->replaceUsesOfWith(call,assembled);
+    if(native!=call)call->eraseFromParent();
   }
 
   // Software reduction uses integer texture reads, so every addressing mode,
@@ -2279,8 +2355,13 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
               (options & SCORPI_SHADER_BINDING_POLICY) ? requirements(call->getArgOperand(2)) : 0;
           if (SampleOffsetAxes(call, sample.second) & sampler)
             return false;
-          const bool cubeComparison = (sample.second == ResourceKind::TextureCube || sample.second == ResourceKind::TextureCubeArray) &&
-              (Opcode(call) == OpCode::SampleCmp || Opcode(call) == OpCode::SampleCmpLevelZero);
+          const auto opcode = Opcode(call);
+          const bool cube = sample.second == ResourceKind::TextureCube || sample.second == ResourceKind::TextureCubeArray;
+          const bool cubeComparison = cube && Comparison(opcode);
+          // Color reads without a special binding can stay in the texture
+          // unit. Keep the required gradient and comparison corrections.
+          if (cube && !Gather(opcode) && (opcode == OpCode::SampleGrad || cubeComparison) &&
+              call->getType()->getStructElementType(0)->isFloatTy()) return false;
           if ((options & SCORPI_SHADER_BINDING_POLICY) &&
               ((requirements(call->getArgOperand(1)) & (SCORPI_SAMPLING_RESOURCE_MIN_LOD | (feedbackUsed(call) || cubeComparison ? SCORPI_SAMPLING_SPARSE : 0))) ||
                (requirements(call->getArgOperand(2)) & (SCORPI_SAMPLING_REDUCTION |
@@ -2294,6 +2375,15 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
           return !feedbackUsed(call);
         }), textureLoads.end());
   }
+  // Cube lowering consumes the sampler bias and replaces SampleGrad. Only
+  // surviving native gradient calls need the separate bias adaptation.
+  std::set<CallInst *> cubeGradients;
+  for (const auto &sample : samples)
+    if (Opcode(sample.first) == OpCode::SampleGrad &&
+        (sample.second == ResourceKind::TextureCube || sample.second == ResourceKind::TextureCubeArray) &&
+        sample.first->getType()->getStructElementType(0)->isFloatTy()) cubeGradients.insert(sample.first);
+  gradientBiasSamples.erase(std::remove_if(gradientBiasSamples.begin(),gradientBiasSamples.end(),
+      [&](CallInst *call){return cubeGradients.count(call)!=0;}),gradientBiasSamples.end());
   if (rawLoads.empty() && calls.empty() && samples.empty() && textureLoads.empty() && bufferLoads.empty() &&
       nullBufferAccesses.empty() && appendStores.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || fixedTrig || loweredIntegerArithmetic;
   // Only statuses whose producers are replaced use our canonical 0/1 ABI.
