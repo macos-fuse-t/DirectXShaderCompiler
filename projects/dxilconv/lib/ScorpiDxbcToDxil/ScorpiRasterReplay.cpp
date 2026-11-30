@@ -626,6 +626,15 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
     coverage = b.CreateSelect(inBounds, b.CreateExtractValue(loaded, 0), b.getInt32(0));
   }
   auto *maskedCoverage = b.CreateAnd(coverage, b.getInt32(sampleMask));
+  const bool earlyDepth = dm.m_ShaderFlags.GetForceEarlyDepthStencil();
+  Value *executionCoverage = maskedCoverage;
+  if (depthReplay && earlyDepth) {
+    auto *passed = opCall(OpCode::BufferLoad, i32,
+        {coverageHandle, b.CreateAdd(address,
+            b.getInt32(SCORPI_RASTER_REPLAY_EARLY_COVERAGE_OFFSET)),
+         UndefValue::get(i32)});
+    executionCoverage = b.CreateAnd(maskedCoverage, b.CreateExtractValue(passed, 0));
+  }
   // Attachment queries use native visibility slots. Pure pixel-frequency
   // shaders must stay pixel-frequency (in particular SV_Position stays at
   // the pixel center); only sample-frequency shaders require SampleIndex.
@@ -634,16 +643,15 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
   auto *sample = b.CreateAdd(nativeSample, sampleBase);
   auto *bit = b.CreateShl(b.getInt32(1), sample);
   auto *active =
-      b.CreateICmpNE(b.CreateAnd(maskedCoverage, bit), b.getInt32(0));
+      b.CreateICmpNE(b.CreateAnd(executionCoverage, bit), b.getInt32(0));
   if (!sampleFrequency) {
-    auto *firstBit = b.CreateAnd(maskedCoverage, b.CreateNeg(maskedCoverage));
+    auto *firstBit = b.CreateAnd(executionCoverage, b.CreateNeg(executionCoverage));
     active = b.CreateAnd(active, b.CreateICmpEQ(bit, firstBit));
   }
   auto *alive = b.CreateAlloca(b.getInt1Ty(), nullptr, "replay.alive");
   b.CreateStore(active, alive);
   auto *outputCoverage = b.CreateAlloca(i32, nullptr, "replay.outputCoverage");
   auto *queryStart = b.CreateStore(b.getInt32(UINT32_MAX), outputCoverage);
-  const bool earlyDepth = dm.m_ShaderFlags.GetForceEarlyDepthStencil();
   auto recordVisibility = [&](IRBuilder<> &at, Value *survives, Value *outputMask) {
     Value *bits = sampleFrequency ? bit : maskedCoverage;
     bits = at.CreateAnd(bits, outputMask);
@@ -833,7 +841,7 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
       if (auto *ret = dyn_cast<ReturnInst>(block.getTerminator())) returns.push_back(ret);
     for (auto *ret : returns) {
       IRBuilder<> at(ret);
-      Value *finalCoverage = depthReplay ? at.CreateAnd(at.CreateLoad(outputCoverage), maskedCoverage) : at.getInt32(1);
+      Value *finalCoverage = depthReplay ? at.CreateAnd(at.CreateLoad(outputCoverage), executionCoverage) : at.getInt32(1);
       auto *valid = at.CreateAnd(at.CreateLoad(alive),
           at.CreateICmpNE(depthReplay ? finalCoverage : at.CreateAnd(at.CreateLoad(outputCoverage), at.getInt32(1)), at.getInt32(0)));
       // A forced-sample RTV has one output sample. Use a monotonic half-alpha

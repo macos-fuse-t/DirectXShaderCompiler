@@ -220,6 +220,8 @@ ScorpiInspectCoverageTransform(const void *code, size_t size,
     const void *metadata, size_t metadata_size, uint32_t samples,
     uint32_t output_masks[16]);
 
+// Early-depth replay keeps geometric input coverage separate from test results.
+enum { SCORPI_RASTER_REPLAY_EARLY_COVERAGE_OFFSET = 128 * 1024 };
 typedef struct ScorpiRasterReplayParameters {
   uint32_t width, height, coverage_base_element, sample_base;
   int32_t origin_x, origin_y;
