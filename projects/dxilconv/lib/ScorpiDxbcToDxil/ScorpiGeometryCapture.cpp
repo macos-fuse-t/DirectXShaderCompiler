@@ -657,6 +657,7 @@ bool PrepareGeometryShaderCapture(hlsl::DxilModule &dm, uint32_t space,
     dm.SetStreamPrimitiveTopology(DXIL::PrimitiveTopology::PointList);
     dm.SetActiveStreamMask(1);
   }
+  DemoteCaptureRouting(dm.GetInputSignature());
   dm.CollectShaderFlagsForModule();
   auto *module = dm.GetModule();
   for (auto it = module->begin(); it != module->end();) {
@@ -742,6 +743,10 @@ std::unique_ptr<llvm::Module> CreateGeometryCaptureModule(
     if (!positionOnlyCapture) copyElement(dm.GetOutputSignature(), *e);
   }
   if (capture && !tessellated) DemoteCaptureRouting(dm.GetInputSignature());
+  if (!capture) {
+    if (tessellated) DemoteCaptureRouting(dm.GetOutputSignature());
+    else DemoteCullDistance(dm.GetOutputSignature());
+  }
   if (tessellated && capture) AddTessellationCaptureSignature(dm.GetInputSignature(),vertexStride/4);
   if (positionOnlyCapture) {
     // The capture stage writes application attributes to the UAV, not to a
@@ -824,6 +829,52 @@ std::unique_ptr<llvm::Module> CreateGeometryCaptureModule(
       firstVertex = b.CreateSelect(swap, b.CreateSub(b.getInt32(3), firstVertex), firstVertex);
     }
   }
+  // CullDistance is a primitive test, before rasterization and after SO capture.
+  // Inspect the captured records on the GPU. Invalidating every replay position
+  // preserves primitive order and executes the application producer exactly once.
+  bool cullDistance = false;
+  if (!capture && !tessellated) {
+    auto load = [&](Value *address) -> Value * {
+      return b.CreateExtractValue(call(OpCode::BufferLoad, i32,
+          {handle, address, UndefValue::get(i32)}), 0);
+    };
+    auto primitiveVertex = [&](unsigned vertex) -> Value * {
+      if (compacted) {
+        auto *table = b.CreateExtractValue(parameters, 3);
+        auto *primitive = b.CreateUDiv(firstVertex, b.getInt32(verticesPerPrimitive));
+        auto *address = b.CreateAdd(table, b.CreateAdd(b.CreateMul(primitive,
+            b.getInt32(16)), b.getInt32(vertex*4)));
+        return b.CreateAdd(load(address), b.getInt32(8));
+      }
+      if (generated)
+        return b.CreateAdd(firstRecord, b.getInt32(8 + vertex*(generated->vertex_stride+8)));
+      auto *primitive = b.CreateUDiv(firstVertex, b.getInt32(verticesPerPrimitive));
+      return b.CreateMul(b.CreateAdd(b.CreateMul(primitive, b.getInt32(verticesPerPrimitive)),
+          b.getInt32(vertex)), b.getInt32(vertexStride));
+    };
+    unsigned offset = 0;
+    for (const auto &e : source.GetOutputSignature().GetElements()) {
+      if (e->GetKind() == DXIL::SemanticKind::CullDistance &&
+          (!generated || e->GetOutputStream() == rasterizedStream)) {
+        cullDistance = true;
+        for (unsigned component = 0; component < e->GetRows()*e->GetCols(); ++component) {
+          Value *allOutside = b.getTrue();
+          for (unsigned vertex = 0; vertex < verticesPerPrimitive; ++vertex) {
+            auto *bits = load(b.CreateAdd(primitiveVertex(vertex), b.getInt32(offset+component*4)));
+            auto *magnitude = b.CreateAnd(bits, b.getInt32(0x7fffffff));
+            // Integer classification preserves NaN and signed-zero semantics
+            // even when the native shader compiler enables fast floating point.
+            auto *nan = b.CreateICmpUGT(magnitude, b.getInt32(0x7f800000));
+            auto *negative = b.CreateAnd(b.CreateICmpSLT(bits, b.getInt32(0)),
+                b.CreateICmpNE(magnitude, b.getInt32(0)));
+            allOutside = b.CreateAnd(allOutside, b.CreateOr(nan, negative));
+          }
+          valid = b.CreateAnd(valid, b.CreateNot(allOutside));
+        }
+      }
+      offset += e->GetRows()*e->GetCols()*4;
+    }
+  }
   for (unsigned vertex=0;vertex<(capture?verticesPerPrimitive:1);++vertex) {
     Value *base=b.CreateMul(b.CreateAdd(firstVertex,b.getInt32(vertex)),b.getInt32(vertexStride));
     if (compacted) base = b.CreateAdd(firstRecord, b.getInt32(8));
@@ -861,7 +912,7 @@ std::unique_ptr<llvm::Module> CreateGeometryCaptureModule(
           auto *bits=b.CreateExtractValue(load,0);
           value=type==i32?bits:b.CreateBitCast(bits,type);
         }
-        if (generated && e->GetKind() == DXIL::SemanticKind::Position)
+        if ((generated || cullDistance) && e->GetKind() == DXIL::SemanticKind::Position)
           value = b.CreateSelect(valid, value, ConstantFP::get(type, col == 3 ? 1.0 : 2.0));
         if (!positionOnlyCapture)
           call(OpCode::StoreOutput,type,{b.getInt32(id),b.getInt32(row),b.getInt8(col),value});

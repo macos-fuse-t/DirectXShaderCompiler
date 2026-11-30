@@ -21,6 +21,18 @@
 #include <vector>
 
 namespace scorpi {
+void DemoteCullDistance(hlsl::DxilSignature &signature) {
+  using namespace hlsl;
+  for (const auto &e : signature.GetElements()) {
+    if (e->GetKind() != DXIL::SemanticKind::CullDistance) continue;
+    auto mask = e->GetUsageMask();
+    e->Initialize("SCORPI_CULL_DISTANCE", e->GetCompType(), *e->GetInterpolationMode(),
+        e->GetRows(), e->GetCols(), e->GetStartRow(), e->GetStartCol(),
+        e->GetID(), e->GetSemanticIndexVec());
+    e->SetKind(DXIL::SemanticKind::Arbitrary);
+    e->SetUsageMask(mask);
+  }
+}
 void DemoteCaptureRouting(hlsl::DxilSignature &signature) {
   using namespace hlsl;
   for (const auto &e : signature.GetElements()) {

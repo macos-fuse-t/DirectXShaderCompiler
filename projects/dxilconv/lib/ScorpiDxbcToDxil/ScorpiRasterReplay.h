@@ -10,6 +10,7 @@ class DxilSignature;
 }
 namespace scorpi {
 void DemoteCaptureRouting(hlsl::DxilSignature &signature);
+void DemoteCullDistance(hlsl::DxilSignature &signature);
 bool PreservePixelDiscardWrites(hlsl::DxilModule &module);
 bool LowerPackedBlending(hlsl::DxilModule &module, uint32_t registerSpace,
     const ScorpiPackedBlendTarget *targets, size_t count, std::string &error);
