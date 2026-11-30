@@ -1071,6 +1071,17 @@ public:
     auto *mip0 = b.CreateFPToUI(b.CreateSelect(mipLinear, base, unary(OpCode::Round_ni, b.CreateFAdd(lod,f(.5)))), b.getInt32Ty());
     auto *useMip1 = b.CreateAnd(mipLinear, b.CreateFCmpONE(lod, base));
     const bool array = kind == ResourceKind::Texture2DArray;
+    if (customBorder) {
+      auto *range = b.CreateAnd(borderMapping, b.getInt32(SCORPI_TEXTURE_BORDER_UNORM | SCORPI_TEXTURE_BORDER_SNORM));
+      auto *normalized = b.CreateICmpNE(range, b.getInt32(0));
+      auto *lower = b.CreateSelect(b.CreateICmpEQ(range, b.getInt32(SCORPI_TEXTURE_BORDER_SNORM)), f(-1), f(0));
+      for (auto &component : customColor) {
+        auto *raw = b.CreateBitCast(component, b.getFloatTy());
+        auto *finiteOrInfinity = b.CreateSelect(b.CreateFCmpORD(raw, raw), raw, f(0));
+        auto *clamped = min(max(finiteOrInfinity, lower), f(1));
+        component = b.CreateSelect(normalized, clamped, raw);
+      }
+    }
     BasicBlock *borderFilterExit = nullptr;
     Value *borderFilterResult = nullptr;
     // Ordinary linear filtering is linear in the border color as well as in
@@ -1112,7 +1123,7 @@ public:
         Value *color = f(0);
         for (unsigned component = 0; component < 4; ++component)
           color = b.CreateSelect(b.CreateICmpEQ(selector, b.getInt32(component)),
-              b.CreateBitCast(customColor[component], b.getFloatTy()), color);
+              customColor[component], color);
         // Constant-zero/one components are the same for either border.
         delta[c] = b.CreateFPCast(color, elementType);
       }
@@ -1322,7 +1333,7 @@ public:
           if (customBorder) {
             Value *mapped = ConstantFP::get(b.getFloatTy(),0);
             for (unsigned component = 0; component < 4; ++component)
-              mapped=b.CreateSelect(b.CreateICmpEQ(selector,b.getInt32(component)),b.CreateBitCast(customColor[component],b.getFloatTy()),mapped);
+              mapped=b.CreateSelect(b.CreateICmpEQ(selector,b.getInt32(component)),customColor[component],mapped);
             mapped=b.CreateSelect(b.CreateICmpEQ(selector,b.getInt32(5)),f(1),mapped);
             borderValue=b.CreateSelect(custom,b.CreateFPCast(mapped,elementType),borderValue);
           }

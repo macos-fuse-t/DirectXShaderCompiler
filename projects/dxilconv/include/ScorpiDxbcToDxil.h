@@ -392,11 +392,11 @@ SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiPromoteTexture1D(const void *code, size_t size, void **binary,
     size_t *binary_size, char *error, size_t error_size);
 
-// Private descriptor metadata ABI v4. Each heap slot contains a native buffer
+// Private descriptor metadata ABI v5. Each heap slot contains a native buffer
 // descriptor for an immutable view-local payload: a 32-byte record followed by
 // sparse feedback (when needed). Copies preserve that descriptor verbatim.
 // t0 is per-draw root metadata; resource and sampler payloads use disjoint ranges.
-#define SCORPI_DESCRIPTOR_METADATA_ABI 4
+#define SCORPI_DESCRIPTOR_METADATA_ABI 5
 #define SCORPI_METADATA_RECORD_BYTES 32
 // Buffer lock identity is the byte offset within a 64-KiB backing tile.
 // Texture identities use full-resource coordinates; word 7 carries the view
@@ -532,6 +532,9 @@ ScorpiLowerTextureLayouts(const void *code, size_t size, int split_msaa8,
 // Only accesses reaching a custom-border sampler need its filtered fallback.
 #define SCORPI_SAMPLING_CUSTOM_BORDER 512u
 #define SCORPI_SAMPLING_PIXEL_COORDINATES 1024u
+// Texture metadata word 5 holds four 3-bit channel selectors and the normalized border range.
+#define SCORPI_TEXTURE_BORDER_UNORM (1u << 12)
+#define SCORPI_TEXTURE_BORDER_SNORM (1u << 13)
 #define SCORPI_SAMPLER_CUSTOM_BORDER_BIT (1u << 28)
 #define SCORPI_SAMPLER_NON_NORMALIZED_BIT (1u << 29)
 // Private sampler metadata stores RGBA in words 0, 1, 6, 7. Native descriptor
