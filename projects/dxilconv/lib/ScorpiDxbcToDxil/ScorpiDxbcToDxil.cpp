@@ -2512,7 +2512,14 @@ extern "C" int ScorpiLowerTypedBufferViewsWithSamplingPolicy(const void *code, s
     const bool lowered_buffers = ScorpiLowerTypedBuffers(
         *dm, bindings, binding_count, metadata_space, self_offset, options,
         policy, policy_count);
-    if (!lowered_waves && !lowered_buffers)
+    // D3D hardware treats pow2 partitioning as integer. Any power-of-two
+    // rounding requested by the application is already in its hull shader.
+    using hlsl::DXIL::TessellatorPartitioning;
+    const bool integer_partition = dm->GetShaderModel()->IsHS() &&
+        dm->GetTessellatorPartitioning() == TessellatorPartitioning::Pow2;
+    if (integer_partition)
+      dm->SetTessellatorPartitioning(TessellatorPartitioning::Integer);
+    if (!lowered_waves && !lowered_buffers && !integer_partition)
       return SCORPI_DXBC_TO_DXIL_OK;
     if (trace) std::fprintf(stderr, "shader lowering options=%u requirements=%zu instructions_before=%zu instructions_after=%zu\n",
         options, policy_count, before, instructions());
