@@ -829,6 +829,20 @@ uint32_t InspectDxbcRasterizer(const void *code, size_t size) {
     if (!length || length > tokens[1] - offset)
       throw std::runtime_error("invalid DXBC instruction length");
     switch (opcode) {
+    case D3D10_SB_OPCODE_DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY: {
+      const auto topology=DECODE_D3D10_SB_GS_OUTPUT_PRIMITIVE_TOPOLOGY(tokens[offset]);
+      if(topology==D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
+          topology==D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)
+        requirements|=SCORPI_RASTERIZER_OUTPUT_TRIANGLES;
+      break;
+    }
+    case D3D11_SB_OPCODE_DCL_TESS_OUTPUT_PRIMITIVE: {
+      const auto primitive=DECODE_D3D11_SB_TESS_OUTPUT_PRIMITIVE(tokens[offset]);
+      if(primitive==D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW ||
+          primitive==D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CCW)
+        requirements|=SCORPI_RASTERIZER_OUTPUT_TRIANGLES;
+      break;
+    }
     case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED:
     case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_RAW:
     case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED:
@@ -840,11 +854,16 @@ uint32_t InspectDxbcRasterizer(const void *code, size_t size) {
     case D3D10_SB_OPCODE_DCL_INPUT_PS:
     case D3D10_SB_OPCODE_DCL_INPUT_PS_SIV:
     case D3D10_SB_OPCODE_DCL_INPUT_PS_SGV:
+    case D3D10_SB_OPCODE_DCL_OUTPUT:
       if (length < 2) throw std::runtime_error("truncated DXBC rasterizer operand");
       parser.ParseInstruction(&instruction);
       if (parser.CurrentTokenOffset() != offset + length)
         throw std::runtime_error("invalid DXBC rasterizer instruction");
-      if (opcode == D3D10_1_SB_OPCODE_SAMPLE_INFO) {
+      if (opcode == D3D10_SB_OPCODE_DCL_OUTPUT) {
+        const auto type=instruction.m_Operands[0].OperandType();
+        if(type==D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH || type==D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL ||
+            type==D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL) requirements|=SCORPI_RASTERIZER_OUTPUT_DEPTH;
+      } else if (opcode == D3D10_1_SB_OPCODE_SAMPLE_INFO) {
         if (instruction.m_Operands[1].OperandType() == D3D10_SB_OPERAND_TYPE_RASTERIZER)
           requirements |= SCORPI_RASTERIZER_SAMPLE_COUNT;
       } else {
@@ -989,9 +1008,11 @@ extern "C" int ScorpiInspectRasterizerRequirements(const void *code, size_t size
       declared |= function.getName().startswith("dx.op.renderTargetGetSampleCount") ||
           function.getName().startswith("dx.op.evalCentroid.") ||
           function.getName().startswith("dx.op.coverage.");
-    const bool pixel = hlsl::GetVersionShaderType(program->ProgramVersion) ==
-        hlsl::DXIL::ShaderKind::Pixel;
-    if (!declared && !pixel) return SCORPI_DXBC_TO_DXIL_OK;
+    const auto kind=hlsl::GetVersionShaderType(program->ProgramVersion);
+    const bool pixel = kind==hlsl::DXIL::ShaderKind::Pixel;
+    const bool topology = kind==hlsl::DXIL::ShaderKind::Geometry ||
+        kind==hlsl::DXIL::ShaderKind::Hull || kind==hlsl::DXIL::ShaderKind::Mesh;
+    if (!declared && !pixel && !topology) return SCORPI_DXBC_TO_DXIL_OK;
     auto &module = *parsed.get();
     auto *bindless_annotations = pixel && module.getFunction("dx.op.createHandleFromHeap")
         ? module.getFunction("dx.op.annotateHandle") : nullptr;
@@ -1015,6 +1036,36 @@ extern "C" int ScorpiInspectRasterizerRequirements(const void *code, size_t size
           *requirements |= SCORPI_RASTERIZER_ORDERED_VIEWS;
           break;
         }
+      }
+    }
+    if (topology) {
+      hlsl::DxilMDHelper helper(&module,
+          std::unique_ptr<hlsl::DxilExtraPropertyHelper>(new hlsl::DxilExtraPropertyHelper(&module)));
+      const auto *entries=helper.GetDxilEntryPoints();
+      if(!entries || entries->getNumOperands()!=1) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+      llvm::Function *entry=nullptr;std::string name;
+      const llvm::MDOperand *signatures=nullptr,*resources=nullptr,*properties=nullptr;
+      helper.GetDxilEntryPoint(entries->getOperand(0),entry,name,signatures,resources,properties);
+      auto *values=properties?llvm::dyn_cast_or_null<llvm::MDNode>(properties->get()):nullptr;
+      if(values) for(unsigned i=0;i+1<values->getNumOperands();i+=2) {
+        const auto tag=helper.ConstMDToUint32(values->getOperand(i));
+        auto *state=llvm::dyn_cast_or_null<llvm::MDNode>(values->getOperand(i+1));
+        unsigned index=0;
+        if(kind==hlsl::DXIL::ShaderKind::Geometry && tag==hlsl::DxilMDHelper::kDxilGSStateTag)
+          index=hlsl::DxilMDHelper::kDxilGSStateOutputStreamTopology;
+        else if(kind==hlsl::DXIL::ShaderKind::Hull && tag==hlsl::DxilMDHelper::kDxilHSStateTag)
+          index=hlsl::DxilMDHelper::kDxilHSStateTessellatorOutputPrimitive;
+        else if(kind==hlsl::DXIL::ShaderKind::Mesh && tag==hlsl::DxilMDHelper::kDxilMSStateTag)
+          index=hlsl::DxilMDHelper::kDxilMSStateOutputTopology;
+        else continue;
+        if(!state || state->getNumOperands()<=index) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+        const auto output=helper.ConstMDToUint32(state->getOperand(index));
+        const bool triangles=kind==hlsl::DXIL::ShaderKind::Geometry ?
+            output==unsigned(hlsl::DXIL::PrimitiveTopology::TriangleList) || output==unsigned(hlsl::DXIL::PrimitiveTopology::TriangleStrip) :
+            kind==hlsl::DXIL::ShaderKind::Hull ? output==unsigned(hlsl::DXIL::TessellatorOutputPrimitive::TriangleCW) ||
+                output==unsigned(hlsl::DXIL::TessellatorOutputPrimitive::TriangleCCW) :
+            output==unsigned(hlsl::DXIL::MeshOutputTopology::Triangle);
+        if(triangles) *requirements|=SCORPI_RASTERIZER_OUTPUT_TRIANGLES;
       }
     }
     if (pixel) {
@@ -1044,6 +1095,11 @@ extern "C" int ScorpiInspectRasterizerRequirements(const void *code, size_t size
       }
       hlsl::DxilEntrySignature signature(hlsl::DXIL::ShaderKind::Pixel, true);
       helper.LoadDxilSignatures(*signatures, signature);
+      for(const auto &element:signature.OutputSignature.GetElements()) {
+        const auto kind=element->GetKind();
+        if(kind==hlsl::DXIL::SemanticKind::Depth || kind==hlsl::DXIL::SemanticKind::DepthLessEqual ||
+            kind==hlsl::DXIL::SemanticKind::DepthGreaterEqual) *requirements|=SCORPI_RASTERIZER_OUTPUT_DEPTH;
+      }
       for (const auto &element : signature.InputSignature.GetElements())
         if (element->GetInterpolationMode()->IsAnyCentroid())
           *requirements |= SCORPI_RASTERIZER_CENTROID;
@@ -2427,7 +2483,7 @@ extern "C" int ScorpiLowerTypedBufferViewsWithSamplingPolicy(const void *code, s
   SetError(error, error_size, "");
   if (!binary || !binary_size || !code || !size || (!bindings && binding_count) ||
       (!policy && policy_count) ||
-      (options & ~(SCORPI_SHADER_NATIVE_TEXTURES | SCORPI_SHADER_NO_MINMAX_FILTERING | SCORPI_SHADER_BINDING_POLICY | SCORPI_SHADER_NATIVE_TYPED_BUFFERS | SCORPI_SHADER_TYPED_DIMENSIONS_ONLY | SCORPI_SHADER_FLUSH_FP32_COMPARISON_INPUTS | SCORPI_SHADER_FLUSH_FP32_ARITHMETIC | SCORPI_SHADER_FLAT_FLOAT_INPUT_BITS | SCORPI_SHADER_NATIVE_LINEAR_BORDER | SCORPI_SHADER_UNORM24_DEPTH)))
+      (options & ~(SCORPI_SHADER_NATIVE_TEXTURES | SCORPI_SHADER_NO_MINMAX_FILTERING | SCORPI_SHADER_BINDING_POLICY | SCORPI_SHADER_NATIVE_TYPED_BUFFERS | SCORPI_SHADER_TYPED_DIMENSIONS_ONLY | SCORPI_SHADER_FLUSH_FP32_COMPARISON_INPUTS | SCORPI_SHADER_FLUSH_FP32_ARITHMETIC | SCORPI_SHADER_FLAT_FLOAT_INPUT_BITS | SCORPI_SHADER_NATIVE_LINEAR_BORDER | SCORPI_SHADER_UNORM24_DEPTH | SCORPI_SHADER_DEFER_UNORM24_DEPTH)))
     return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
   *binary = nullptr; *binary_size = 0;
   try {

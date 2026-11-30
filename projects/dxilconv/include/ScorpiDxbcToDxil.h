@@ -185,6 +185,8 @@ enum {
   SCORPI_RASTERIZER_CENTROID = 2,
   SCORPI_RASTERIZER_INPUT_COVERAGE = 4,
   SCORPI_RASTERIZER_ORDERED_VIEWS = 8,
+  SCORPI_RASTERIZER_OUTPUT_DEPTH = 16,
+  SCORPI_RASTERIZER_OUTPUT_TRIANGLES = 32,
 };
 // Inspect once per shader. Ordinary shaders do not require a rasterizer variant.
 SCORPI_DXBC_TO_DXIL_EXPORT int
@@ -544,6 +546,7 @@ ScorpiLowerTextureLayouts(const void *code, size_t size, int split_msaa8,
 // Transport only flat FP32 varyings as integer bits; interpolation is unchanged.
 #define SCORPI_SHADER_FLAT_FLOAT_INPUT_BITS 128u
 #define SCORPI_SHADER_UNORM24_DEPTH 512u
+#define SCORPI_SHADER_DEFER_UNORM24_DEPTH 1024u
 // The renderer has verified native 8-bit spatial border-filter precision on
 // this device. Enable the linear SampleLevel border-correction fast path.
 #define SCORPI_SHADER_NATIVE_LINEAR_BORDER 256u

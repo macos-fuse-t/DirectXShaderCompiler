@@ -1977,7 +1977,7 @@ bool RetypeFlatFloatInputs(DxilModule &dm) {
   return true;
 }
 
-bool QuantizeUnorm24Depth(DxilModule &dm) {
+bool QuantizeUnorm24Depth(DxilModule &dm, bool defer) {
   if (!dm.GetShaderModel()->IsPS()) return false;
   unsigned depthID = UINT32_MAX;
   for (auto &element : dm.GetOutputSignature().GetElements()) {
@@ -2010,6 +2010,7 @@ bool QuantizeUnorm24Depth(DxilModule &dm) {
     return b.CreateBitCast(bits, b.getFloatTy());
   };
   if (depthID != UINT32_MAX) {
+    if(defer)return true;
     for (auto &function : *dm.GetModule()) for (auto &block : function)
       for (auto &instruction : block)
         if (auto *call = dyn_cast<CallInst>(&instruction))
@@ -2041,7 +2042,7 @@ bool QuantizeUnorm24Depth(DxilModule &dm) {
       auto *value = b.CreateCall(dm.GetOP()->GetOpFunc(OpCode::LoadInput, b.getFloatTy()),
           {b.getInt32(unsigned(OpCode::LoadInput)), b.getInt32(positionID), b.getInt32(0), b.getInt8(2), UndefValue::get(b.getInt32Ty())});
       b.CreateCall(dm.GetOP()->GetOpFunc(OpCode::StoreOutput, b.getFloatTy()),
-          {b.getInt32(unsigned(OpCode::StoreOutput)), b.getInt32(depthID), b.getInt32(0), b.getInt8(0), quantize(b, value)});
+          {b.getInt32(unsigned(OpCode::StoreOutput)), b.getInt32(depthID), b.getInt32(0), b.getInt8(0), defer?value:quantize(b, value)});
     }
   return true;
 }
@@ -2061,7 +2062,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
   const bool preservedHalfRounding = PreserveHalfRoundingInputs(dm);
   const bool preservedMinimumNonfinite = PreserveMinimumPrecisionNonfiniteConstants(dm);
   const bool flatFloatInputs = (options & SCORPI_SHADER_FLAT_FLOAT_INPUT_BITS) && RetypeFlatFloatInputs(dm);
-  const bool unormDepth = (options & SCORPI_SHADER_UNORM24_DEPTH) && QuantizeUnorm24Depth(dm);
+  const bool unormDepth = (options & SCORPI_SHADER_UNORM24_DEPTH) && QuantizeUnorm24Depth(dm,options & SCORPI_SHADER_DEFER_UNORM24_DEPTH);
   const bool loweredDomainInputs = LowerDynamicDomainInputs(dm);
   std::vector<CallInst *> calls;
   std::vector<std::pair<CallInst *, ResourceKind>> samples;
