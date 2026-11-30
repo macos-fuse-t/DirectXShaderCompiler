@@ -1316,7 +1316,7 @@ extern "C" int ScorpiCreateLogicOpShader(const void *code, size_t size,
 static int CreateRasterReplayShader(
     const void *code, size_t size, uint32_t register_space,
     uint32_t sample_count, uint32_t sample_mask, void **binary,
-    size_t *binary_size, char *error_message, size_t error_message_size, bool vertex, bool generated = false, bool geometry_link = false, bool attachments = false, bool alpha_to_coverage = false, uint32_t *requirements = nullptr, bool pixel_draw_ids = false, bool color_replay = false, bool depth_replay = false, bool capture_vertex = false) {
+    size_t *binary_size, char *error_message, size_t error_message_size, bool vertex, bool generated = false, bool geometry_link = false, bool attachments = false, uint32_t sample_options = 0, uint32_t *requirements = nullptr, bool pixel_draw_ids = false, bool color_replay = false, bool depth_replay = false, bool capture_vertex = false, bool no_depth_stencil = false) {
   SetError(error_message, error_message_size, "");
   if (!binary || !binary_size) return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
   *binary = nullptr;
@@ -1337,9 +1337,11 @@ static int CreateRasterReplayShader(
     if (!parsed) throw std::runtime_error("invalid replay shader bitcode");
     auto *dxil = hlsl::DxilModule::TryGetDxilModule(parsed.get().get());
     std::string error;
+    if (dxil && no_depth_stencil) dxil->m_ShaderFlags.SetForceEarlyDepthStencil(false);
     if (!dxil || !(geometry_link ? scorpi::LowerGeometryPrimitiveId(*dxil, error)
         : (vertex || pixel_draw_ids) ? scorpi::PrepareRasterReplayDrawIds(*dxil, register_space, error)
-        : scorpi::PrepareRasterReplayPixelShader(*dxil, register_space, sample_count, sample_mask, error, generated, attachments, alpha_to_coverage, requirements, color_replay, depth_replay)))
+        : scorpi::PrepareRasterReplayPixelShader(*dxil, register_space, sample_count, sample_mask, error, generated, attachments, (sample_options & SCORPI_MSAA8_ALPHA_TO_COVERAGE) != 0, requirements, color_replay, depth_replay,
+                (sample_options & SCORPI_MSAA8_CONSERVATIVE_COVERAGE) != 0)))
       throw std::runtime_error(error.empty() ? "missing DXIL module" : error);
     if (capture_vertex) scorpi::DemoteCaptureRouting(dxil->GetOutputSignature());
     // The replay transforms change signatures. Serialized ViewID state still
@@ -1396,11 +1398,12 @@ extern "C" int ScorpiCreateForcedSamplePixelShader(
 extern "C" int ScorpiCreateDepthReplayPixelShader(
     const void *code, size_t size, uint32_t space, uint32_t samples, uint32_t mask, uint32_t options,
     void **binary, size_t *binary_size, char *error, size_t error_size) {
-  if (options & ~(SCORPI_FORCED_SAMPLE_GENERATED | SCORPI_FORCED_SAMPLE_ALPHA_TO_COVERAGE))
+  if (options & ~(SCORPI_FORCED_SAMPLE_GENERATED | SCORPI_FORCED_SAMPLE_ALPHA_TO_COVERAGE | SCORPI_FORCED_SAMPLE_NO_DEPTH_STENCIL | SCORPI_FORCED_SAMPLE_CONSERVATIVE))
     return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
   return CreateRasterReplayShader(code, size, space, samples, mask, binary,
       binary_size, error, error_size, false, (options & SCORPI_FORCED_SAMPLE_GENERATED) != 0,
-      false, false, (options & SCORPI_FORCED_SAMPLE_ALPHA_TO_COVERAGE) != 0, nullptr, false, true, true);
+      false, false, ((options & SCORPI_FORCED_SAMPLE_ALPHA_TO_COVERAGE) ? SCORPI_MSAA8_ALPHA_TO_COVERAGE : 0) |
+          ((options & SCORPI_FORCED_SAMPLE_CONSERVATIVE) ? SCORPI_MSAA8_CONSERVATIVE_COVERAGE : 0), nullptr, false, true, true, false, (options & SCORPI_FORCED_SAMPLE_NO_DEPTH_STENCIL) != 0);
 }
 
 extern "C" int ScorpiInspectDepthRequirements(const void *code, size_t size, uint32_t *requirements) {
@@ -1470,11 +1473,11 @@ extern "C" int ScorpiCreateMsaa8PixelShaderVariant(
     const void *code, size_t size, uint32_t space, uint32_t mask, int generated,
     uint32_t options, void **binary, size_t *binary_size, char *error, size_t error_size, uint32_t *requirements) {
   if (requirements) *requirements = SCORPI_MSAA8_REPLAY_COVERAGE;
-  if (options & ~SCORPI_MSAA8_ALPHA_TO_COVERAGE)
+  if (options & ~(SCORPI_MSAA8_ALPHA_TO_COVERAGE | SCORPI_MSAA8_CONSERVATIVE_COVERAGE))
     return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
   return CreateRasterReplayShader(code, size, space, 8, mask, binary,
       binary_size, error, error_size, false, generated != 0, false, true,
-      (options & SCORPI_MSAA8_ALPHA_TO_COVERAGE) != 0, requirements);
+      options, requirements);
 }
 
 extern "C" int ScorpiCreateGeneratedRasterReplayPixelShader(

@@ -26,5 +26,5 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &module,
                                     std::string &error, bool generated = false,
                                     bool attachments = false, bool alphaToCoverage = false,
                                     uint32_t *requirements = nullptr, bool colorReplay = false,
-                                    bool depthReplay = false);
+                                    bool depthReplay = false, bool conservative = false);
 } // namespace scorpi

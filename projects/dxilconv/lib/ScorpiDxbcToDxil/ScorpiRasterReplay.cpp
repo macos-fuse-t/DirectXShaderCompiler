@@ -23,10 +23,16 @@ namespace scorpi {
 void DemoteCaptureRouting(hlsl::DxilSignature &signature) {
   using namespace hlsl;
   for (const auto &e : signature.GetElements()) {
-    const bool layer = e->GetKind() == DXIL::SemanticKind::RenderTargetArrayIndex;
-    if (!layer && e->GetKind() != DXIL::SemanticKind::ViewPortArrayIndex) continue;
+    const char *name = nullptr;
+    switch (e->GetKind()) {
+    case DXIL::SemanticKind::RenderTargetArrayIndex: name = "SCORPI_CAPTURE_LAYER"; break;
+    case DXIL::SemanticKind::ViewPortArrayIndex: name = "SCORPI_CAPTURE_VIEWPORT"; break;
+    case DXIL::SemanticKind::ClipDistance: name = "SCORPI_CAPTURE_CLIP"; break;
+    case DXIL::SemanticKind::CullDistance: name = "SCORPI_CAPTURE_CULL"; break;
+    default: continue;
+    }
     auto mask = e->GetUsageMask();
-    e->Initialize(layer ? "SCORPI_CAPTURE_LAYER" : "SCORPI_CAPTURE_VIEWPORT",
+    e->Initialize(name,
         e->GetCompType(), *e->GetInterpolationMode(), e->GetRows(), e->GetCols(),
         e->GetStartRow(), e->GetStartCol(), e->GetID(), e->GetSemanticIndexVec());
     e->SetKind(DXIL::SemanticKind::Arbitrary);e->SetUsageMask(mask);
@@ -359,7 +365,7 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
                                     uint32_t registerSpace,
                                     uint32_t sampleCount, uint32_t sampleMask,
                                     std::string &error, bool generated, bool attachments, bool alphaToCoverage,
-                                    uint32_t *requirements, bool colorReplay, bool depthReplay) {
+                                    uint32_t *requirements, bool colorReplay, bool depthReplay, bool conservative) {
   using namespace llvm;
   using namespace hlsl;
   auto fail = [&](const char *why) {
@@ -408,8 +414,8 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
       !dm.m_ShaderFlags.GetResourceDescriptorHeapIndexing();
   for (const auto &e : dm.GetInputSignature().GetElements()) {
     sampleFrequency |= e->GetInterpolationMode()->IsAnySample();
-    nativeCoverage &= !e->GetInterpolationMode()->IsAnyCentroid() &&
-        e->GetKind() != DXIL::SemanticKind::Coverage;
+    nativeCoverage &= (conservative || !e->GetInterpolationMode()->IsAnyCentroid()) &&
+        (conservative || e->GetKind() != DXIL::SemanticKind::Coverage);
   }
   for (auto &block : *entry)
     for (auto &inst : block) {
@@ -430,8 +436,8 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
         return fail("raster replay encountered a nonconstant DXIL opcode");
       auto op = static_cast<OpCode>(opcode->getZExtValue());
       sampleFrequency |= op == OpCode::SampleIndex;
-      nativeCoverage &= op != OpCode::Coverage && op != OpCode::InnerCoverage &&
-          op != OpCode::EvalCentroid && !IsWrite(op);
+      nativeCoverage &= (conservative || op != OpCode::Coverage) && op != OpCode::InnerCoverage &&
+          (conservative || op != OpCode::EvalCentroid) && !IsWrite(op);
       originalCalls.push_back(call);
     }
 
@@ -707,7 +713,7 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
   auto *helperAtCenter =
       b.CreateAnd(b.CreateICmpEQ(maskedCoverage, b.getInt32(0)),
                   b.getInt1(sampleMask == ((1u << sampleCount) - 1)));
-  auto *centroidAtCenter = b.CreateOr(fullCoverage, helperAtCenter);
+  auto *centroidAtCenter = b.CreateOr(b.getInt1(conservative),b.CreateOr(fullCoverage, helperAtCenter));
   Value *centroidOffset[2];
   for (unsigned axis = 0; axis < 2; ++axis)
     centroidOffset[axis] =

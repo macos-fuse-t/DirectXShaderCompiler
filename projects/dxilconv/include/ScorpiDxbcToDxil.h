@@ -267,7 +267,11 @@ ScorpiCreateRasterReplayPixelShader(const void *code, size_t size,
 // group, then composites the records to single-sample attachments in order.
 enum {
   SCORPI_FORCED_SAMPLE_GENERATED = 1,
-  SCORPI_FORCED_SAMPLE_ALPHA_TO_COVERAGE = 2
+  SCORPI_FORCED_SAMPLE_ALPHA_TO_COVERAGE = 2,
+  // Depth-replay records can also broadcast colour across physical groups.
+  // With tests disabled, an early-depth qualifier has no observable effect.
+  SCORPI_FORCED_SAMPLE_NO_DEPTH_STENCIL = 4,
+  SCORPI_FORCED_SAMPLE_CONSERVATIVE = 8
 };
 
 SCORPI_DXBC_TO_DXIL_EXPORT int ScorpiCreateRasterReplayCaptureVertexShader(
@@ -484,6 +488,7 @@ SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiCreateMsaa8PixelShader(const void *code, size_t size, uint32_t space,
     uint32_t mask, int generated, void **binary, size_t *binary_size, char *error, size_t error_size);
 #define SCORPI_MSAA8_ALPHA_TO_COVERAGE 1u
+#define SCORPI_MSAA8_CONSERVATIVE_COVERAGE 2u
 // When requested, report whether full logical coverage must be collected.
 // A zero result permits native per-group raster coverage and whole-draw batching.
 #define SCORPI_MSAA8_REPLAY_COVERAGE 1u
