@@ -766,7 +766,26 @@ extern "C" int ScorpiInspectOutputCoverage(const void *code, size_t size,
     if (!hlsl::IsValidDxilContainer(container, binary.size()))
       return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
     const auto *part = hlsl::GetDxilPartByType(container, hlsl::DFCC_OutputSignature);
-    if (!part) return SCORPI_DXBC_TO_DXIL_OK;
+    if (!part) {
+      // The D3D12 DDI can supply the program without container signature
+      // parts. Its DXIL metadata still declares the original PS outputs.
+      const auto *program = hlsl::GetDxilProgramHeader(container, hlsl::DFCC_DXIL);
+      if (!program) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+      llvm::LLVMContext context;
+      auto source = llvm::MemoryBuffer::getMemBuffer(llvm::StringRef(
+          hlsl::GetDxilBitcodeData(program), hlsl::GetDxilBitcodeSize(program)),
+          "output-coverage", false);
+      auto parsed = llvm::parseBitcodeFile(source->getMemBufferRef(), context);
+      if (!parsed) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+      auto *module = hlsl::DxilModule::TryGetDxilModule(parsed.get().get());
+      if (!module) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+      for (const auto &element : module->GetOutputSignature().GetElements())
+        if (element->GetKind() == hlsl::DXIL::SemanticKind::Coverage) {
+          *writes_coverage = 1;
+          break;
+        }
+      return SCORPI_DXBC_TO_DXIL_OK;
+    }
     if (part->PartSize < sizeof(hlsl::DxilProgramSignature))
       return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
     hlsl::DxilProgramSignature signature;
