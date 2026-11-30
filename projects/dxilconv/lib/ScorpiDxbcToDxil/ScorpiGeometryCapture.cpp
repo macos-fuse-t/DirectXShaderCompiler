@@ -34,6 +34,8 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include <algorithm>
+#include <stdexcept>
 #include <unordered_map>
 namespace scorpi {
 namespace {
@@ -108,9 +110,32 @@ static void AddTessellationCaptureSignature(hlsl::DxilSignature &signature, uint
 // PlacePointIn1D), using the same 16-bit fixed-point interpolation.
 // Per-patch control: half point count, split, fraction, reciprocal floor/ceil,
 // original detail/density, and parity. It lives after the capture allocation.
+struct IsolineFactorLocation { unsigned id,row; int registerRow; };
+static std::vector<IsolineFactorLocation> IsolineFactorLocations(hlsl::DxilModule &dm,bool required=true) {
+  std::vector<IsolineFactorLocation> locations;
+  for(const auto &element:dm.GetPatchConstOrPrimSignature().GetElements()) {
+    if(element->GetKind()!=hlsl::DXIL::SemanticKind::TessFactor)continue;
+    for(unsigned row=0;row<element->GetRows();++row)
+      locations.push_back({element->GetID(),row,element->GetStartRow()+int(row)});
+  }
+  std::stable_sort(locations.begin(),locations.end(),[](const IsolineFactorLocation &a,const IsolineFactorLocation &b){return a.registerRow<b.registerRow;});
+  if(locations.size()!=2) {
+    if(required)throw std::runtime_error("invalid isoline tessellation-factor signature");
+    return {};
+  }
+  // The private Metal interface uses one density/detail ordering regardless
+  // of whether DXC emitted an array or DXBC conversion emitted scalar rows.
+  for(unsigned i=0;i<locations.size();++i) {
+    auto &element=dm.GetPatchConstOrPrimSignature().GetElement(locations[i].id);
+    auto indices=element.GetSemanticIndexVec();indices.at(locations[i].row)=i;
+    element.SetSemanticIndexVec(indices);
+  }
+  return locations;
+}
 static void PrepareIsolineTopology(hlsl::DxilModule &dm, uint32_t space) {
   using namespace llvm;using namespace hlsl;
   if(dm.GetTessellatorDomain()!=DXIL::TessellatorDomain::IsoLine)return;
+  const auto factors=IsolineFactorLocations(dm);
   const auto partition=dm.GetTessellatorPartitioning();
   const bool oddMode=partition==DXIL::TessellatorPartitioning::FractionalOdd;
   const bool fractional=oddMode||partition==DXIL::TessellatorPartitioning::FractionalEven;
@@ -134,6 +159,11 @@ static void PrepareIsolineTopology(hlsl::DxilModule &dm, uint32_t space) {
     for(auto *store:stores) {
       auto *row=store->getArgOperand(2);
       if(isa<ConstantInt>(row)){constantStores.push_back(store);continue;}
+      const auto id=unsigned(cast<ConstantInt>(store->getArgOperand(1))->getZExtValue());
+      if(dm.GetPatchConstOrPrimSignature().GetElement(id).GetRows()==1) {
+        store->setArgOperand(2,ConstantInt::get(row->getType(),0));
+        constantStores.push_back(store);continue;
+      }
       IRBuilder<> branch(store);
       TerminatorInst *densityEnd=nullptr,*detailEnd=nullptr;
       SplitBlockAndInsertIfThenElse(branch.CreateICmpEQ(row,branch.getInt32(0)),
@@ -161,9 +191,16 @@ static void PrepareIsolineTopology(hlsl::DxilModule &dm, uint32_t space) {
     };
     for(auto *store:constantStores) {
       b.SetInsertPoint(store);auto *original=store->getArgOperand(4);
-      const unsigned row=unsigned(cast<ConstantInt>(store->getArgOperand(2))->getZExtValue());
-      // The converter's isoline topology consumes detail before density.
-      store->setArgOperand(2,b.getInt32(1-row));
+      const auto id=unsigned(cast<ConstantInt>(store->getArgOperand(1))->getZExtValue());
+      const auto localRow=unsigned(cast<ConstantInt>(store->getArgOperand(2))->getZExtValue());
+      const auto location=std::find_if(factors.begin(),factors.end(),[&](const IsolineFactorLocation &f){return f.id==id&&f.row==localRow;});
+      if(location==factors.end())throw std::runtime_error("invalid isoline tessellation-factor row");
+      const unsigned row=unsigned(location-factors.begin());
+      // FXC may emit two scalar signature elements instead of one array.
+      // Route to the opposite factor's actual ID and local row, preserving
+      // the application's signature allocation and all other patch constants.
+      store->setArgOperand(1,b.getInt32(factors[1-row].id));
+      store->setArgOperand(2,b.getInt32(factors[1-row].row));
       if(!row) {write(24,{b.CreateBitCast(original,b.getInt32Ty())});continue;}
       Value *factor=op(OpCode::FMin,{op(OpCode::FMax,{original,fp(fractional&&!oddMode?2:1)}),fp(oddMode?63:64)});
       if(!fractional)factor=op(OpCode::Round_pi,{factor});
@@ -192,6 +229,7 @@ static void PrepareIsolineTopology(hlsl::DxilModule &dm, uint32_t space) {
 static void RestoreIsolineCoordinates(hlsl::DxilModule &dm,uint32_t space) {
   using namespace llvm;using namespace hlsl;
   if(dm.GetTessellatorDomain()!=DXIL::TessellatorDomain::IsoLine)return;
+  const auto factors=IsolineFactorLocations(dm,false);
   auto *entry=dm.GetEntryFunction();SmallVector<CallInst *,4> coordinates,patchLoads;
   for(auto &block:*entry)for(auto &instruction:block)if(auto *c=dyn_cast<CallInst>(&instruction)) {
     auto *fn=c->getCalledFunction();auto *component=c->getNumArgOperands()>1?dyn_cast<ConstantInt>(c->getArgOperand(1)):nullptr;
@@ -236,9 +274,12 @@ static void RestoreIsolineCoordinates(hlsl::DxilModule &dm,uint32_t space) {
     for(auto *use:uses)use->set(mapped);
   }
   for(auto *c:patchLoads) {
-    auto *id=dyn_cast<ConstantInt>(c->getArgOperand(1));auto *row=dyn_cast<ConstantInt>(c->getArgOperand(2));
-    if(id&&row&&row->getZExtValue()<2&&dm.GetPatchConstOrPrimSignature().GetElement(unsigned(id->getZExtValue())).GetKind()==DXIL::SemanticKind::TessFactor) {
-      b.SetInsertPoint(c);auto *value=b.CreateBitCast(b.CreateExtractValue(extra,row->isZero()?2:1),b.getFloatTy());
+    auto *id=dyn_cast<ConstantInt>(c->getArgOperand(1));auto *row=c->getArgOperand(2);
+    if(id&&dm.GetPatchConstOrPrimSignature().GetElement(unsigned(id->getZExtValue())).GetKind()==DXIL::SemanticKind::TessFactor) {
+      b.SetInsertPoint(c);
+      Value *density=factors.empty()?b.CreateICmpEQ(row,b.getInt32(0)):
+          factors[0].id==id->getZExtValue()?b.CreateICmpEQ(row,b.getInt32(factors[0].row)):static_cast<Value *>(b.getFalse());
+      auto *value=b.CreateBitCast(b.CreateSelect(density,b.CreateExtractValue(extra,2),b.CreateExtractValue(extra,1)),b.getFloatTy());
       c->replaceAllUsesWith(value);c->eraseFromParent();
     }
   }
