@@ -820,10 +820,12 @@ public:
     SinkFootprint(footprint,reduce);
     b.SetInsertPoint(reduce);
     lod=b.CreateFAdd(lod,b.CreateBitCast(bias,b.getFloatTy()));
-    lod=min(max(max(max(min(lod,b.CreateBitCast(maximum,b.getFloatTy())),b.CreateBitCast(minimum,b.getFloatTy())),accessMin),f(0)),last);
+    lod=max(max(min(lod,b.CreateBitCast(maximum,b.getFloatTy())),b.CreateBitCast(minimum,b.getFloatTy())),accessMin);
+    auto *filterLod=lod;
+    lod=min(max(lod,f(0)),last);
     if(gather)lod=f(0);
     Value *mipLinear=gather?b.getFalse():b.CreateICmpNE(b.CreateAnd(state,b.getInt32(1)),b.getInt32(0));
-    Value *linear=gather?b.getTrue():b.CreateICmpNE(b.CreateAnd(state,b.CreateSelect(b.CreateFCmpOGT(lod,f(0)),b.getInt32(16),b.getInt32(4))),b.getInt32(0));
+    Value *linear=gather?b.getTrue():b.CreateICmpNE(b.CreateAnd(state,b.CreateSelect(b.CreateFCmpOGT(filterLod,f(0)),b.getInt32(16),b.getInt32(4))),b.getInt32(0));
     auto *isMin=b.CreateICmpEQ(b.CreateAnd(state,b.getInt32(0x180)),b.getInt32(0x100));
     auto *base=unary(OpCode::Round_ni,lod);auto *mf=b.CreateSelect(mipLinear,b.CreateFSub(lod,base),f(0));
     auto *mip0=b.CreateFPToUI(b.CreateSelect(mipLinear,base,unary(OpCode::Round_ni,b.CreateFAdd(lod,f(.5)))),b.getInt32Ty());
@@ -1081,7 +1083,12 @@ public:
     Value *lod = b.CreateFAdd(sourceLod,b.CreateBitCast(bias,b.getFloatTy()));
     // D3D gives MinLOD precedence even when it exceeds MaxLOD.
     lod = max(min(lod, b.CreateBitCast(maximum, b.getFloatTy())), b.CreateBitCast(minimum, b.getFloatTy()));
-    lod = min(max(max(lod, accessMinimum), f(0)), lastMip);
+    // Sampler/resource clamps select minification versus magnification;
+    // the resource's last mip only bounds which image is fetched. A one-mip
+    // texture can still be minified and must not always use the mag filter.
+    lod = max(lod, accessMinimum);
+    auto *filterLod = lod;
+    lod = min(max(lod, f(0)), lastMip);
     if(anisoSteps) {
       auto *nearest=unary(OpCode::Round_ne,lod);
       lod=b.CreateSelect(b.CreateFCmpOLT(unary(OpCode::FAbs,b.CreateFSub(lod,nearest)),f(1e-5)),nearest,lod);
@@ -1089,7 +1096,7 @@ public:
     if(gather)lod=f(0);
     Value *mipLinear = gather?b.getFalse():b.CreateICmpNE(b.CreateAnd(state, b.getInt32(1)), b.getInt32(0));
     Value *linear = gather?b.getTrue():b.CreateICmpNE(b.CreateAnd(state,
-        b.CreateSelect(b.CreateFCmpOGT(lod, f(0)), b.getInt32(0x10), b.getInt32(4))), b.getInt32(0));
+        b.CreateSelect(b.CreateFCmpOGT(filterLod, f(0)), b.getInt32(0x10), b.getInt32(4))), b.getInt32(0));
     auto *isMin = b.CreateICmpEQ(b.CreateAnd(state, b.getInt32(0x180)), b.getInt32(0x100));
     auto *base = unary(OpCode::Round_ni, lod);
     auto *mipFraction = b.CreateSelect(mipLinear,b.CreateFSub(lod,base),f(0));
