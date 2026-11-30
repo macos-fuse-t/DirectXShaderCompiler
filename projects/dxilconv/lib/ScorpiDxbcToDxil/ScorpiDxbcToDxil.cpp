@@ -2319,7 +2319,7 @@ static uint32_t SampleOnly(const ScorpiDescriptorAccess &r) { return r.sample_on
 template <typename Binding>
 static int InspectBindings(const void *code, size_t size,
     const void *metadata, size_t metadata_size, Binding *bindings,
-    size_t *count, bool access_only) {
+    size_t *count, bool access_only, uint32_t *sampler_requirements = nullptr) {
   if (!code || !size || !count) return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
   try {
     DxcMallocScope malloc_scope;
@@ -2334,6 +2334,7 @@ static int InspectBindings(const void *code, size_t size,
     if (!parsed) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
     auto *dm = hlsl::DxilModule::TryGetDxilModule(parsed.get().get());
     if (!dm) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+    if (sampler_requirements) *sampler_requirements = ScorpiSamplerRequirements(*dm);
     std::vector<Binding> ranges;
     const auto appendRange = [&](uint32_t resourceClass, uint32_t space,
                                  uint32_t first, uint32_t count) {
@@ -2472,6 +2473,12 @@ extern "C" int ScorpiInspectSamplingBindings(const void *code, size_t size,
   return InspectBindings(code, size, metadata, metadata_size, bindings, count, false);
 }
 
+extern "C" int ScorpiInspectSamplingBindingsWithRequirements(const void *code, size_t size,
+    const void *metadata, size_t metadata_size, ScorpiSamplingBinding *bindings,
+    size_t *count, uint32_t *sampler_requirements) {
+  return InspectBindings(code, size, metadata, metadata_size, bindings, count, false, sampler_requirements);
+}
+
 extern "C" int ScorpiInspectDescriptorAccess(const void *code, size_t size,
     const void *metadata, size_t metadata_size, ScorpiDescriptorAccess *bindings, size_t *count) {
   return InspectBindings(code, size, metadata, metadata_size, bindings, count, true);
@@ -2535,7 +2542,7 @@ extern "C" int ScorpiLowerTypedBufferViewsWithSamplingPolicy(const void *code, s
   SetError(error, error_size, "");
   if (!binary || !binary_size || !code || !size || (!bindings && binding_count) ||
       (!policy && policy_count) ||
-      (options & ~(SCORPI_SHADER_NATIVE_TEXTURES | SCORPI_SHADER_NO_MINMAX_FILTERING | SCORPI_SHADER_BINDING_POLICY | SCORPI_SHADER_NATIVE_TYPED_BUFFERS | SCORPI_SHADER_TYPED_DIMENSIONS_ONLY | SCORPI_SHADER_FLUSH_FP32_COMPARISON_INPUTS | SCORPI_SHADER_FLUSH_FP32_ARITHMETIC | SCORPI_SHADER_FLAT_FLOAT_INPUT_BITS | SCORPI_SHADER_NATIVE_LINEAR_BORDER | SCORPI_SHADER_UNORM24_DEPTH | SCORPI_SHADER_DEFER_UNORM24_DEPTH)))
+      (options & ~(SCORPI_SHADER_NATIVE_TEXTURES | SCORPI_SHADER_NO_MINMAX_FILTERING | SCORPI_SHADER_BINDING_POLICY | SCORPI_SHADER_NATIVE_TYPED_BUFFERS | SCORPI_SHADER_TYPED_DIMENSIONS_ONLY | SCORPI_SHADER_FLUSH_FP32_COMPARISON_INPUTS | SCORPI_SHADER_FLUSH_FP32_ARITHMETIC | SCORPI_SHADER_FLAT_FLOAT_INPUT_BITS | SCORPI_SHADER_NATIVE_LINEAR_BORDER | SCORPI_SHADER_UNORM24_DEPTH | SCORPI_SHADER_DEFER_UNORM24_DEPTH | SCORPI_SHADER_SPECIALIZE_SAMPLERS)))
     return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
   *binary = nullptr; *binary_size = 0;
   try {

@@ -67,6 +67,18 @@ bool Comparison(OpCode op){return op==OpCode::SampleCmp||op==OpCode::SampleCmpLe
 bool Implicit(OpCode op){return op==OpCode::Sample||op==OpCode::SampleBias||op==OpCode::SampleCmp;}
 bool ClampOperand(OpCode op){return op==OpCode::Sample||op==OpCode::SampleBias||op==OpCode::SampleGrad||op==OpCode::SampleCmp;}
 
+uint32_t SampleOffsetAxes(CallInst *call, ResourceKind kind) {
+  if (kind == ResourceKind::TextureCube || kind == ResourceKind::TextureCubeArray) return 0;
+  uint32_t axes = 0;
+  for (unsigned axis = 0; axis < (kind == ResourceKind::Texture3D ? 3u : 2u); ++axis) {
+    auto *offset = call->getArgOperand(7 + axis);
+    if (isa<UndefValue>(offset)) continue;
+    auto *constant = dyn_cast<ConstantInt>(offset);
+    if (!constant || !constant->isZero()) axes |= SCORPI_SAMPLING_OFFSET_ADDRESS_U << axis;
+  }
+  return axes;
+}
+
 // This GPU's native minimum-LOD operand is quantized to sixteenths. Exact
 // native clamps stay native; only instructions requesting finer precision
 // need a fallback. Dynamic clamps make this decision at the access itself.
@@ -241,7 +253,7 @@ class Lowering {
   bool minmaxFiltering;
   bool nativeTextures;
   bool nativeLinearBorder;
-  bool bindingPolicy;
+  bool bindingPolicy, specializeSamplers;
   const ScorpiSamplingRequirement *policy;
   size_t policyCount;
   std::map<Function *, Value *> metadataHandles;
@@ -313,7 +325,9 @@ public:
       minmaxFiltering(!(options & (SCORPI_SHADER_NO_MINMAX_FILTERING | SCORPI_SHADER_NATIVE_TEXTURES))),
       nativeTextures(options & SCORPI_SHADER_NATIVE_TEXTURES),
       nativeLinearBorder(options & SCORPI_SHADER_NATIVE_LINEAR_BORDER),
-      bindingPolicy(options & SCORPI_SHADER_BINDING_POLICY), policy(p), policyCount(pn) {
+      bindingPolicy(options & SCORPI_SHADER_BINDING_POLICY),
+      specializeSamplers(options & SCORPI_SHADER_SPECIALIZE_SAMPLERS),
+      policy(p), policyCount(pn) {
     (void)self; // ABI v3 never subtracts GPU addresses.
     auto &ctx = dm.GetModule()->getContext();
     auto resource = std::make_unique<DxilResource>();
@@ -893,14 +907,12 @@ public:
   // reduction support. Unclamped ordinary sampling keeps the original instruction.
   void RewriteSample(CallInst *call, ResourceKind kind) {
     std::set<Value *> policySeen;
+    const uint32_t samplerRequirements = bindingPolicy ?
+        SamplingRequirements(dm, call->getArgOperand(2), policy, policyCount, policySeen) : 0;
     const bool minmaxFiltering = bindingPolicy ?
-        (SamplingRequirements(dm, call->getArgOperand(2), policy, policyCount, policySeen) & SCORPI_SAMPLING_REDUCTION) != 0 : this->minmaxFiltering;
-    policySeen.clear();
-    const bool customBorder = bindingPolicy &&
-        (SamplingRequirements(dm, call->getArgOperand(2), policy, policyCount, policySeen) & SCORPI_SAMPLING_CUSTOM_BORDER);
-    policySeen.clear();
-    const bool pixelCoordinates = bindingPolicy &&
-        (SamplingRequirements(dm, call->getArgOperand(2), policy, policyCount, policySeen) & SCORPI_SAMPLING_PIXEL_COORDINATES);
+        (samplerRequirements & SCORPI_SAMPLING_REDUCTION) != 0 : this->minmaxFiltering;
+    const bool customBorder = samplerRequirements & SCORPI_SAMPLING_CUSTOM_BORDER;
+    const bool pixelCoordinates = samplerRequirements & SCORPI_SAMPLING_PIXEL_COORDINATES;
     if(kind==ResourceKind::TextureCube || kind==ResourceKind::TextureCubeArray){RewriteCubeSample(call,kind);return;}
     std::vector<User*> originalUsers(call->user_begin(),call->user_end());
     const auto opcode = Opcode(call);
@@ -910,7 +922,9 @@ public:
     auto *bias = Word(sampler, 4);
     auto *resourceMinimum = Word(texture, 4);
     const bool preciseClamp = NeedsClampPrecision(call);
-    const bool nativeColor = !customBorder && !preciseClamp && !minmaxFiltering && isa<ConstantInt>(resourceMinimum) && cast<ConstantInt>(resourceMinimum)->isZero();
+    const uint32_t specialization = specializeSamplers ? samplerRequirements : UINT32_MAX;
+    const bool offsetAddressing = (SampleOffsetAxes(call, kind) & specialization) != 0;
+    const bool nativeColor = !offsetAddressing && !customBorder && !preciseClamp && !minmaxFiltering && isa<ConstantInt>(resourceMinimum) && cast<ConstantInt>(resourceMinimum)->isZero();
     auto *borderMapping = Word(texture, 5);
     Value *customColor[4] = {};
     if (customBorder) {
@@ -1045,6 +1059,17 @@ public:
     }
     auto *otherFallback = pre.CreateOr(precision,pre.CreateOr(clampedOrdinary,
         minmaxFiltering?pre.CreateICmpNE(pre.CreateAnd(state,pre.getInt32(0x100)),pre.getInt32(0)):pre.getFalse()));
+    // Native Metal sampling drops integer offsets for repeat and mirror
+    // addressing. Apply the offset in texel space before those address modes;
+    // clamp/border modes retain their native instruction and filtering.
+    if (offsetAddressing) for (unsigned axis = 0; axis < axes; ++axis) {
+      auto *offset = call->getArgOperand(7 + axis);
+      if (isa<UndefValue>(offset)) continue;
+      auto *mode = pre.CreateAnd(pre.CreateLShr(state,pre.getInt32(9+axis*3)),pre.getInt32(7));
+      auto *address = pre.CreateOr(pre.CreateICmpEQ(mode,pre.getInt32(1)),
+          pre.CreateOr(pre.CreateICmpEQ(mode,pre.getInt32(2)),pre.CreateICmpEQ(mode,pre.getInt32(5))));
+      otherFallback = pre.CreateOr(otherFallback,pre.CreateAnd(address,pre.CreateICmpNE(offset,pre.getInt32(0))));
+    }
     Value *custom = customBorder ? pre.CreateICmpNE(pre.CreateAnd(state,pre.getInt32(SCORPI_SAMPLER_CUSTOM_BORDER_BIT)),pre.getInt32(0)) : pre.getFalse();
     pre.CreateCondBr(pre.CreateOr(otherFallback,custom),reduce,normal);
     SinkFootprint(footprint, reduce);
@@ -1316,12 +1341,12 @@ public:
           layer = b.CreateSelect(b.CreateICmpSLT(layer,b.getInt32(0)),b.getInt32(0),layer);
           coords[2] = b.CreateSelect(b.CreateICmpSGT(layer,last),last,layer);
         }
-        Value *loaded = ((gather && !customBorder) || nativeColor) ? static_cast<Value *>(UndefValue::get(call->getType())) : Call(b,OpCode::TextureLoad,elementType,
+        Value *loaded = ((gather && !customBorder && !offsetAddressing) || nativeColor) ? static_cast<Value *>(UndefValue::get(call->getType())) : Call(b,OpCode::TextureLoad,elementType,
             {texture,level,coords[0],coords[1],coords[2],b.getInt32(0),b.getInt32(0),
              axes == 3 ? static_cast<Value *>(b.getInt32(0)) : UndefValue::get(b.getInt32Ty())});
         auto *border = b.CreateAnd(b.CreateLShr(state,b.getInt32(18)),b.getInt32(3));
         for (unsigned c = 0; c < 4; ++c) {
-          if((gather && !customBorder)||nativeColor){result=b.CreateInsertValue(result,b.CreateExtractValue(call,c),c);continue;}
+          if((gather && !customBorder && !offsetAddressing)||nativeColor){result=b.CreateInsertValue(result,b.CreateExtractValue(call,c),c);continue;}
           const unsigned channel = comparison ? 0 : gather ? cast<ConstantInt>(call->getArgOperand(9))->getZExtValue() : c;
           auto *selector = b.CreateAnd(b.CreateLShr(borderMapping,b.getInt32(channel*3)),b.getInt32(7));
           auto *colorOne = b.CreateOr(b.CreateICmpEQ(border,b.getInt32(2)),
@@ -1329,17 +1354,19 @@ public:
           auto *isOne = b.CreateOr(b.CreateICmpEQ(selector,b.getInt32(5)),
               b.CreateAnd(b.CreateICmpULT(selector,b.getInt32(4)),colorOne));
           auto *borderValue = b.CreateSelect(isOne,
-              ConstantFP::get(elementType,1),ConstantFP::get(elementType,0));
+              elementType->isIntegerTy() ? static_cast<Constant *>(ConstantInt::get(elementType,1)) : ConstantFP::get(elementType,1),
+              Constant::getNullValue(elementType));
           if (customBorder) {
             Value *mapped = ConstantFP::get(b.getFloatTy(),0);
             for (unsigned component = 0; component < 4; ++component)
               mapped=b.CreateSelect(b.CreateICmpEQ(selector,b.getInt32(component)),customColor[component],mapped);
             mapped=b.CreateSelect(b.CreateICmpEQ(selector,b.getInt32(5)),f(1),mapped);
-            borderValue=b.CreateSelect(custom,b.CreateFPCast(mapped,elementType),borderValue);
+            auto *typed = elementType->isIntegerTy() ? b.CreateBitCast(mapped,elementType) : b.CreateFPCast(mapped,elementType);
+            borderValue=b.CreateSelect(custom,typed,borderValue);
           }
           auto *value = b.CreateSelect(outside,borderValue,b.CreateExtractValue(loaded,channel));
           if(comparison)value=Compare(b,state,call->getArgOperand(10),b.CreateSelect(outside,borderValue,b.CreateExtractValue(loaded,0)));
-          if (gather && customBorder) {
+          if (gather && (customBorder || offsetAddressing)) {
             // Gather order is lower-left, lower-right, upper-right, upper-left.
             auto *x=b.CreateAnd(tap,b.getInt32(1));
             auto *component=b.CreateSelect(b.CreateICmpNE(b.CreateAnd(tap,b.getInt32(2)),b.getInt32(0)),x,b.CreateSub(b.getInt32(3),x));
@@ -2062,6 +2089,21 @@ bool QuantizeUnorm24Depth(DxilModule &dm, bool defer) {
 
 bool ScorpiWidenMinimumPrecisionIO(DxilModule &dm) { return WidenMinimumPrecisionIO(dm); }
 
+uint32_t ScorpiSamplerRequirements(DxilModule &dm) {
+  uint32_t requirements = 0;
+  for (auto &function : *dm.GetModule()) for (auto &block : function) for (auto &instruction : block) {
+    auto *call = dyn_cast<CallInst>(&instruction);
+    const auto op = Opcode(call);
+    if ((op == OpCode::SampleLevel || op == OpCode::SampleGrad || Implicit(op) || Gather(op) || Comparison(op)) &&
+        (requirements & SCORPI_SAMPLING_OFFSET_ADDRESSING) != SCORPI_SAMPLING_OFFSET_ADDRESSING) {
+      std::set<Value *> seen;
+      requirements |= SampleOffsetAxes(call, Kind(call->getArgOperand(1), dm, seen));
+    }
+    if (requirements == SCORPI_SAMPLING_OFFSET_ADDRESSING) return requirements;
+  }
+  return requirements;
+}
+
 bool ScorpiHasTypedUavStores(DxilModule &dm) {
   for (auto &function : *dm.GetModule()) for (auto &block : function) for (auto &instruction : block) {
     auto *call = dyn_cast<CallInst>(&instruction);
@@ -2225,6 +2267,11 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
     samples.erase(std::remove_if(samples.begin(), samples.end(),
         [&](const std::pair<CallInst *, ResourceKind> &sample) {
           auto *call = sample.first;
+          const bool specializeSamplers = options & SCORPI_SHADER_SPECIALIZE_SAMPLERS;
+          const uint32_t sampler = !specializeSamplers ? UINT32_MAX :
+              (options & SCORPI_SHADER_BINDING_POLICY) ? requirements(call->getArgOperand(2)) : 0;
+          if (SampleOffsetAxes(call, sample.second) & sampler)
+            return false;
           const bool cubeComparison = (sample.second == ResourceKind::TextureCube || sample.second == ResourceKind::TextureCubeArray) &&
               (Opcode(call) == OpCode::SampleCmp || Opcode(call) == OpCode::SampleCmpLevelZero);
           if ((options & SCORPI_SHADER_BINDING_POLICY) &&

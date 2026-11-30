@@ -443,6 +443,11 @@ typedef struct ScorpiDescriptorAccess {
   // Unknown uses, texture loads and all UAVs are false.
   uint32_t sample_only;
 } ScorpiDescriptorAccess;
+// Also reports which sampler semantics the shader can observe.
+SCORPI_DXBC_TO_DXIL_EXPORT int
+ScorpiInspectSamplingBindingsWithRequirements(const void *code, size_t size,
+    const void *metadata, size_t metadata_size, ScorpiSamplingBinding *bindings,
+    size_t *count, uint32_t *sampler_requirements);
 SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiInspectDescriptorAccess(const void *code, size_t size,
     const void *metadata, size_t metadata_size,
@@ -533,6 +538,16 @@ ScorpiLowerTextureLayouts(const void *code, size_t size, int split_msaa8,
 // Only accesses reaching a custom-border sampler need its filtered fallback.
 #define SCORPI_SAMPLING_CUSTOM_BORDER 512u
 #define SCORPI_SAMPLING_PIXEL_COORDINATES 1024u
+// An offset on an axis with wrap, mirror, or mirror-once needs texel addressing.
+#define SCORPI_SAMPLING_OFFSET_ADDRESS_U 2048u
+#define SCORPI_SAMPLING_OFFSET_ADDRESS_V 4096u
+#define SCORPI_SAMPLING_OFFSET_ADDRESS_W 8192u
+#define SCORPI_SAMPLING_OFFSET_ADDRESSING \
+  (SCORPI_SAMPLING_OFFSET_ADDRESS_U | SCORPI_SAMPLING_OFFSET_ADDRESS_V | SCORPI_SAMPLING_OFFSET_ADDRESS_W)
+// Compare-at-level-zero needs special handling when bias or MinLOD changes LOD 0.
+#define SCORPI_SAMPLING_COMPARISON_ZERO_LOD 16384u
+#define SCORPI_SAMPLER_SPECIALIZATION_REQUIREMENTS \
+  (SCORPI_SAMPLING_OFFSET_ADDRESSING | SCORPI_SAMPLING_COMPARISON_ZERO_LOD)
 // Texture metadata word 5 holds four 3-bit channel selectors and the normalized border range.
 #define SCORPI_TEXTURE_BORDER_UNORM (1u << 12)
 #define SCORPI_TEXTURE_BORDER_SNORM (1u << 13)
@@ -556,6 +571,8 @@ ScorpiLowerTextureLayouts(const void *code, size_t size, int split_msaa8,
 #define SCORPI_SHADER_FLAT_FLOAT_INPUT_BITS 128u
 #define SCORPI_SHADER_UNORM24_DEPTH 512u
 #define SCORPI_SHADER_DEFER_UNORM24_DEPTH 1024u
+// Use known sampler requirements, or ordinary sampling when no policy is supplied.
+#define SCORPI_SHADER_SPECIALIZE_SAMPLERS 2048u
 // The renderer has verified native 8-bit spatial border-filter precision on
 // this device. Enable the linear SampleLevel border-correction fast path.
 #define SCORPI_SHADER_NATIVE_LINEAR_BORDER 256u
