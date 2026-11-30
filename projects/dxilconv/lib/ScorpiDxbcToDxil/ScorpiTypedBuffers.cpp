@@ -253,7 +253,7 @@ class Lowering {
   bool minmaxFiltering;
   bool nativeTextures;
   bool nativeLinearBorder;
-  bool bindingPolicy, specializeSamplers;
+  bool bindingPolicy, specializeSamplers, nativeComparisonLevel;
   const ScorpiSamplingRequirement *policy;
   size_t policyCount;
   std::map<Function *, Value *> metadataHandles;
@@ -327,6 +327,7 @@ public:
       nativeLinearBorder(options & SCORPI_SHADER_NATIVE_LINEAR_BORDER),
       bindingPolicy(options & SCORPI_SHADER_BINDING_POLICY),
       specializeSamplers(options & SCORPI_SHADER_SPECIALIZE_SAMPLERS),
+      nativeComparisonLevel(options & SCORPI_SHADER_NATIVE_COMPARISON_LEVEL),
       policy(p), policyCount(pn) {
     (void)self; // ABI v3 never subtracts GPU addresses.
     auto &ctx = dm.GetModule()->getContext();
@@ -996,13 +997,44 @@ public:
     const auto opcode = Opcode(call);
     const bool implicit = Implicit(opcode),gather=Gather(opcode),comparison=Comparison(opcode);
     auto *texture = call->getArgOperand(1), *sampler = call->getArgOperand(2);
+    const bool comparisonLevelZero = opcode == OpCode::SampleCmpLevelZero && specializeSamplers &&
+        (samplerRequirements & SCORPI_SAMPLING_COMPARISON_ZERO_LOD);
+    if (nativeComparisonLevel && comparisonLevelZero && kind == ResourceKind::Texture2D &&
+        !(samplerRequirements & SCORPI_SAMPLING_COMPARISON_LEVEL_SOFTWARE) &&
+        call->getType()->getStructElementType(0)->isFloatTy() &&
+        !minmaxFiltering && !customBorder && !pixelCoordinates && !SampleOffsetAxes(call, kind)) {
+      policySeen.clear();
+      const auto textureRequirements = SamplingRequirements(dm, texture, policy, policyCount, policySeen);
+      const bool usesStatus = std::any_of(originalUsers.begin(), originalUsers.end(), [](User *user) {
+        auto *extract = dyn_cast<ExtractValueInst>(user);
+        return !extract || (extract->getNumIndices() == 1 && *extract->idx_begin() == 4 && !extract->use_empty());
+      });
+      if (!usesStatus && !(textureRequirements & (SCORPI_SAMPLING_RESOURCE_MIN_LOD | SCORPI_SAMPLING_SPARSE))) {
+        IRBuilder<> b(call);
+        auto *minimum = b.CreateBitCast(Word(sampler, 5), b.getFloatTy());
+        auto *maximum = b.CreateBitCast(Word(sampler, 3), b.getFloatTy());
+        auto *bias = b.CreateBitCast(Word(sampler, 4), b.getFloatTy());
+        auto *lod = Call(b, OpCode::FMin, b.getFloatTy(), {bias, maximum});
+        lod = Call(b, OpCode::FMax, b.getFloatTy(), {lod, minimum});
+        std::vector<Value *> operands;
+        for (unsigned operand = 1; operand < call->getNumArgOperands(); ++operand)
+          operands.push_back(call->getArgOperand(operand));
+        // Metal Shader Converter applies the bound sampler bias to the
+        // native comparison operation. The clamped LOD already includes it.
+        operands.push_back(b.CreateFSub(lod, bias));
+        auto *native = Call(b, OpCode::SampleCmpLevel, b.getFloatTy(), std::move(operands));
+        call->replaceAllUsesWith(native);
+        call->eraseFromParent();
+        return;
+      }
+    }
     auto *state = Word(sampler, 2), *minimum = Word(sampler, 5), *maximum = Word(sampler, 3);
     auto *bias = Word(sampler, 4);
     auto *resourceMinimum = Word(texture, 4);
     const bool preciseClamp = NeedsClampPrecision(call);
     const uint32_t specialization = specializeSamplers ? samplerRequirements : UINT32_MAX;
     const bool offsetAddressing = (SampleOffsetAxes(call, kind) & specialization) != 0;
-    const bool nativeColor = !offsetAddressing && !customBorder && !preciseClamp && !minmaxFiltering && isa<ConstantInt>(resourceMinimum) && cast<ConstantInt>(resourceMinimum)->isZero();
+    const bool nativeColor = !comparisonLevelZero && !offsetAddressing && !customBorder && !preciseClamp && !minmaxFiltering && isa<ConstantInt>(resourceMinimum) && cast<ConstantInt>(resourceMinimum)->isZero();
     auto *borderMapping = Word(texture, 5);
     Value *customColor[4] = {};
     if (customBorder) {
@@ -1137,6 +1169,11 @@ public:
     }
     auto *otherFallback = pre.CreateOr(precision,pre.CreateOr(clampedOrdinary,
         minmaxFiltering?pre.CreateICmpNE(pre.CreateAnd(state,pre.getInt32(0x100)),pre.getInt32(0)):pre.getFalse()));
+    // SampleCmpLevelZero starts at LOD 0 but still applies sampler bias and
+    // clamps. Native lowering ignores them, including their min/mag choice.
+    if (comparisonLevelZero)
+      otherFallback = pre.CreateOr(otherFallback,pre.CreateOr(pre.CreateICmpNE(bias,pre.getInt32(0)),
+          pre.CreateFCmpOGT(pre.CreateBitCast(minimum,pre.getFloatTy()),ConstantFP::get(pre.getFloatTy(),0))));
     // Native Metal sampling drops integer offsets for repeat and mirror
     // addressing. Apply the offset in texel space before those address modes;
     // clamp/border modes retain their native instruction and filtering.
@@ -2177,12 +2214,14 @@ uint32_t ScorpiSamplerRequirements(DxilModule &dm) {
   for (auto &function : *dm.GetModule()) for (auto &block : function) for (auto &instruction : block) {
     auto *call = dyn_cast<CallInst>(&instruction);
     const auto op = Opcode(call);
+    if (op == OpCode::SampleCmpLevelZero)
+      requirements |= SCORPI_SAMPLING_COMPARISON_ZERO_LOD | SCORPI_SAMPLING_COMPARISON_LEVEL_SOFTWARE;
     if ((op == OpCode::SampleLevel || op == OpCode::SampleGrad || Implicit(op) || Gather(op) || Comparison(op)) &&
         (requirements & SCORPI_SAMPLING_OFFSET_ADDRESSING) != SCORPI_SAMPLING_OFFSET_ADDRESSING) {
       std::set<Value *> seen;
       requirements |= SampleOffsetAxes(call, Kind(call->getArgOperand(1), dm, seen));
     }
-    if (requirements == SCORPI_SAMPLING_OFFSET_ADDRESSING) return requirements;
+    if (requirements == SCORPI_SAMPLER_SPECIALIZATION_REQUIREMENTS) return requirements;
   }
   return requirements;
 }
@@ -2353,6 +2392,9 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
           const bool specializeSamplers = options & SCORPI_SHADER_SPECIALIZE_SAMPLERS;
           const uint32_t sampler = !specializeSamplers ? UINT32_MAX :
               (options & SCORPI_SHADER_BINDING_POLICY) ? requirements(call->getArgOperand(2)) : 0;
+          if (Opcode(call) == OpCode::SampleCmpLevelZero && specializeSamplers &&
+              (sampler & SCORPI_SAMPLING_COMPARISON_ZERO_LOD))
+            return false;
           if (SampleOffsetAxes(call, sample.second) & sampler)
             return false;
           const auto opcode = Opcode(call);
