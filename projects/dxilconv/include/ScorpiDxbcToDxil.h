@@ -312,6 +312,7 @@ ScorpiCreateTessellationCaptureShader(const void *code, size_t size,
 
 // Internal geometry capture ABI. capture=1 generates a GS that records the
 // assembled VS output; capture=0 generates a VS that reads those records.
+// SCORPI_GEOMETRY_CAPTURE_NO_RASTER keeps only a dummy position export.
 // Both use a private raw UAV u0 in register_space. Records are packed in
 // output-signature element/row/component order, with vertex_stride bytes.
 SCORPI_DXBC_TO_DXIL_EXPORT int

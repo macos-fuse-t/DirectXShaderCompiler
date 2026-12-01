@@ -2952,7 +2952,7 @@ static int CreateGeometryCaptureBinary(
           layout->vertices_per_primitive, false, *vertex_stride, error, layout,
           compacted, false, false, false, rasterized_stream);
     } else generated = scorpi::CreateGeometryCaptureModule(*dxil, register_space,
-        vertices_per_primitive, capture != 0, *vertex_stride, error);
+        vertices_per_primitive, capture, *vertex_stride, error);
     if (!generated) throw std::runtime_error(error);
     dxil = &generated->GetOrCreateDxilModule();
     hlsl::DxilModule::ClearDxilMetadata(*generated);

@@ -838,12 +838,13 @@ std::unique_ptr<llvm::Module> CreateGeometryPatchDomainModule(
 
 std::unique_ptr<llvm::Module> CreateGeometryCaptureModule(
     const hlsl::DxilModule &source, uint32_t registerSpace,
-    uint32_t verticesPerPrimitive, bool capture, uint32_t &vertexStride,
+    uint32_t verticesPerPrimitive, int captureMode, uint32_t &vertexStride,
     std::string &error, const ScorpiGeometryCaptureLayout *generated, bool compacted, bool tessellated, bool passthrough, bool discardCapture,
     uint32_t rasterizedStream) {
   using namespace llvm;
   using namespace hlsl;
   using DXIL::OpCode;
+  const bool capture = captureMode != SCORPI_GEOMETRY_REPLAY;
   auto fail = [&](const char *why) -> std::unique_ptr<Module> {
     error = why;
     return nullptr;
@@ -889,7 +890,7 @@ std::unique_ptr<llvm::Module> CreateGeometryCaptureModule(
     dm.SetGSInstanceCount(1);
     dm.SetActiveStreamMask(1);
   }
-  bool positionOnlyCapture = tessellated && capture;
+  bool positionOnlyCapture = capture && (tessellated || captureMode == SCORPI_GEOMETRY_CAPTURE_NO_RASTER);
   if (capture) for (const auto &e : source.GetOutputSignature().GetElements())
     positionOnlyCapture |= e->GetKind() == DXIL::SemanticKind::RenderTargetArrayIndex ||
         e->GetKind() == DXIL::SemanticKind::ViewPortArrayIndex;
