@@ -1372,6 +1372,13 @@ public:
         // Comparison has no explicit-LOD instruction at these shader models.
         // Reconstruct point-mip footprints rather than using Metal's ties.
         interior=b.CreateAnd(interior,b.CreateOr(mipLinear,b.CreateICmpEQ(b.CreateExtractValue(dims,3),b.getInt32(1))));
+        auto *modes = b.CreateAnd(state, b.getInt32(0x14));
+        auto *mixed = b.CreateOr(b.CreateICmpEQ(modes, b.getInt32(4)),
+            b.CreateICmpEQ(modes, b.getInt32(16)));
+        // The footprint uses D3D's rounded LOD, so a native min/mag tie
+        // can select a different filter and reach the custom border.
+        auto *filterTie = b.CreateAnd(mixed, b.CreateFCmpOEQ(filterLod, f(0)));
+        interior = b.CreateAnd(interior, b.CreateNot(filterTie));
       }
       for (unsigned mip = 0; mip < (gather ? 1u : 2u); ++mip) {
         auto *level = mip == 0 ? mip0 : b.CreateAdd(mip0,b.CreateZExt(useMip1,b.getInt32Ty()));
