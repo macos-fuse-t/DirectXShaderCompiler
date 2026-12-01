@@ -352,6 +352,12 @@ ScorpiCreateGeometryShaderCapture(const void *code, size_t size,
                                  void **binary, size_t *binary_size,
                                  char *error_message, size_t error_message_size);
 
+// Patch capture returns a hull shader for NO_RASTER. The companion domain
+// shader completes its Metal pipeline; zero tessellation factors suppress it.
+SCORPI_DXBC_TO_DXIL_EXPORT int
+ScorpiCreateGeometryPatchDomainShader(const void *hull_code, size_t hull_size,
+    void **binary, size_t *binary_size, char *error_message, size_t error_message_size);
+
 // Batched generated replay reads a compact table in private UAV u0. Each
 // 16-byte entry is {vertexRecord0, vertexRecord1, vertexRecord2, PrimitiveID}.
 // Parameters.reserved selects its first entry in bytes. Coverage uses a distinct

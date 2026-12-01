@@ -23,4 +23,9 @@ bool GetGeometryCaptureLayout(const hlsl::DxilModule &source,
 bool PrepareGeometryShaderCapture(hlsl::DxilModule &source,
     uint32_t registerSpace, const ScorpiGeometryCaptureLayout &layout,
     std::string &error, bool batched = false, bool rasterize = true);
+uint32_t GeometryInputPatchSize(const hlsl::DxilModule &source);
+bool PrepareGeometryPatchHullShader(hlsl::DxilModule &source,
+    const ScorpiGeometryCaptureLayout &layout, std::string &error);
+std::unique_ptr<llvm::Module> CreateGeometryPatchDomainModule(
+    const hlsl::DxilModule &hull, std::string &error);
 }

@@ -20,6 +20,8 @@
 #include "ScorpiGeometryCapture.h"
 #include "ScorpiRasterReplay.h"
 #include "dxc/DXIL/DxilCBuffer.h"
+#include "dxc/DXIL/DxilFunctionProps.h"
+#include "dxc/DXIL/DxilMetadataHelper.h"
 #include "dxc/DXIL/DxilModule.h"
 #include "dxc/DXIL/DxilOperations.h"
 #include "dxc/DXIL/DxilResource.h"
@@ -668,6 +670,170 @@ bool PrepareGeometryShaderCapture(hlsl::DxilModule &dm, uint32_t space,
   }
   if (verifyModule(*dm.GetModule())) { error = "invalid geometry capture IR"; return false; }
   return true;
+}
+
+uint32_t GeometryInputPatchSize(const hlsl::DxilModule &shader) {
+  using Primitive = hlsl::DXIL::InputPrimitive;
+  if (!shader.GetShaderModel()->IsGS()) return 0;
+  const auto input = shader.GetInputPrimitive();
+  if (input < Primitive::ControlPointPatch1 || input > Primitive::ControlPointPatch32)
+    return 0;
+  return unsigned(input) - unsigned(Primitive::ControlPointPatch1) + 1;
+}
+
+bool PrepareGeometryPatchHullShader(hlsl::DxilModule &dm,
+    const ScorpiGeometryCaptureLayout &layout, std::string &error) {
+  using namespace llvm;
+  using namespace hlsl;
+  const auto patchSize = GeometryInputPatchSize(dm);
+  if (!patchSize || !layout.instance_count || layout.instance_count > 32) {
+    error = "invalid geometry patch capture";
+    return false;
+  }
+  auto &module = *dm.GetModule();
+  auto &ctx = dm.GetCtx();
+  auto *entry = dm.GetEntryFunction();
+  const auto *model = ShaderModel::Get(DXIL::ShaderKind::Hull,
+      dm.GetShaderModel()->GetMajor(), dm.GetShaderModel()->GetMinor());
+  if (!entry || !model || !model->IsValidForDxil()) {
+    error = "no matching shader model for geometry patch capture";
+    return false;
+  }
+
+  // Capture lowering has already replaced the application's output streams
+  // with UAV writes. Each hull output control point executes one GS instance.
+  SmallVector<CallInst *, 8> routing;
+  for (auto &block : *entry)
+    for (auto &instruction : block)
+      if (auto *call = dyn_cast<CallInst>(&instruction)) {
+        auto *function = call->getCalledFunction();
+        if (!function || !function->getName().startswith("dx.op.")) continue;
+        auto *opcode = dyn_cast<ConstantInt>(call->getArgOperand(0));
+        if (!opcode) continue;
+        switch (OpCode(opcode->getZExtValue())) {
+        case OpCode::GSInstanceID:
+        case OpCode::EmitThenCutStream:
+          routing.push_back(call);
+          break;
+        default:
+          break;
+        }
+      }
+  for (auto *call : routing) {
+    if (!call->getType()->isVoidTy()) {
+      IRBuilder<> b(call);
+      call->replaceAllUsesWith(b.CreateCall(
+          dm.GetOP()->GetOpFunc(OpCode::OutputControlPointID, b.getInt32Ty()),
+          {b.getInt32(unsigned(OpCode::OutputControlPointID))}));
+    }
+    call->eraseFromParent();
+  }
+
+  auto *constant = Function::Create(FunctionType::get(Type::getVoidTy(ctx), false),
+      GlobalValue::ExternalLinkage, "ScorpiSuppressTessellation", &module);
+  dm.GetTypeSystem().AddFunctionAnnotation(constant);
+  IRBuilder<> b(BasicBlock::Create(ctx, "entry", constant));
+  auto *store = dm.GetOP()->GetOpFunc(OpCode::StorePatchConstant, b.getFloatTy());
+  for (uint32_t edge = 0; edge < 3; ++edge)
+    b.CreateCall(store, {b.getInt32(unsigned(OpCode::StorePatchConstant)),
+        b.getInt32(0), b.getInt32(edge), b.getInt8(0), ConstantFP::get(b.getFloatTy(), 0)});
+  b.CreateCall(store, {b.getInt32(unsigned(OpCode::StorePatchConstant)),
+      b.getInt32(1), b.getInt32(0), b.getInt8(0), ConstantFP::get(b.getFloatTy(), 0)});
+  b.CreateRetVoid();
+
+  // Keep the application's resource and type metadata. Only the entry-point
+  // stage, signature and stage properties change.
+  DxilModule::ClearDxilMetadata(module);
+  dm.EmitDxilMetadata();
+  DxilMDHelper metadata(&module, std::make_unique<DxilExtraPropertyHelper>(&module));
+  Function *oldEntry = nullptr;
+  std::string entryName;
+  const MDOperand *oldSignatures = nullptr, *resources = nullptr, *oldProperties = nullptr;
+  metadata.SetShaderModel(dm.GetShaderModel());
+  metadata.GetDxilEntryPoint(metadata.GetDxilEntryPoints()->getOperand(0), oldEntry,
+      entryName, oldSignatures, resources, oldProperties);
+
+  DxilEntrySignature signature(DXIL::ShaderKind::Hull, dm.GetUseMinPrecision());
+  metadata.SetShaderModel(model);
+  metadata.LoadDxilSignatures(*oldSignatures, signature);
+  auto &factors = signature.PatchConstOrPrimSignature;
+  auto addFactor = [&](const char *name, DXIL::SemanticKind kind,
+                       unsigned row, unsigned column, std::vector<unsigned> indices) {
+    auto element = factors.CreateElement();
+    element->Initialize(name, CompType::getF32(), DXIL::InterpolationMode::Undefined,
+        unsigned(indices.size()), 1, row, column,
+        DxilSignatureElement::kUndefinedID, indices);
+    element->SetKind(kind);
+    element->SetUsageMask(1);
+    factors.AppendElement(std::move(element));
+  };
+  addFactor("SV_TessFactor", DXIL::SemanticKind::TessFactor, 0, 3, {0, 1, 2});
+  addFactor("SV_InsideTessFactor", DXIL::SemanticKind::InsideTessFactor, 3, 0, {0});
+  DxilFunctionProps properties;
+  properties.shaderKind = DXIL::ShaderKind::Hull;
+  properties.ShaderProps.HS = {constant, DXIL::TessellatorDomain::Tri,
+      DXIL::TessellatorPartitioning::Integer, DXIL::TessellatorOutputPrimitive::TriangleCW,
+      patchSize, layout.instance_count, 64.0f};
+  module.eraseNamedMetadata(module.getNamedMetadata(DxilMDHelper::kDxilShaderModelMDName));
+  metadata.EmitDxilShaderModel(model);
+  std::vector<MDNode *> entries{metadata.EmitDxilEntryPointTuple(entry, entryName,
+      metadata.EmitDxilSignatures(signature), dyn_cast_or_null<MDTuple>(resources->get()),
+      metadata.EmitDxilEntryProperties(dm.m_ShaderFlags.GetShaderFlagsRaw(),
+          properties, dm.GetAutoBindingSpace()))};
+  metadata.UpdateDxilEntryPoints(entries);
+  module.ResetDxilModule();
+  return true;
+}
+
+std::unique_ptr<llvm::Module> CreateGeometryPatchDomainModule(
+    const hlsl::DxilModule &hull, std::string &error) {
+  using namespace llvm;
+  using namespace hlsl;
+  if (!hull.GetShaderModel()->IsHS() || !hull.GetOutputControlPointCount()) {
+    error = "patch capture domain shader requires a capture hull shader";
+    return nullptr;
+  }
+  auto &ctx = hull.GetCtx();
+  auto module = std::make_unique<Module>("ScorpiPatchCaptureDomain", ctx);
+  module->setTargetTriple(hull.GetModule()->getTargetTriple());
+  module->setDataLayout(hull.GetModule()->getDataLayout());
+  auto &dm = module->GetOrCreateDxilModule(true);
+  dm.SetShaderModel(ShaderModel::GetByName("ds_6_0"), false);
+  dm.SetValidatorVersion(1, 8);
+  dm.SetTessellatorDomain(DXIL::TessellatorDomain::Tri);
+  dm.SetInputControlPointCount(hull.GetOutputControlPointCount());
+  auto *entry = Function::Create(FunctionType::get(Type::getVoidTy(ctx), false),
+      GlobalValue::ExternalLinkage, "main", module.get());
+  dm.SetEntryFunction(entry);
+  dm.SetEntryFunctionName("main");
+  dm.GetTypeSystem().AddFunctionAnnotation(entry);
+  const auto copy = [](DxilSignature &target, const DxilSignature &source) {
+    for (const auto &e : source.GetElements()) {
+      auto element = target.CreateElement();
+      element->Initialize(e->GetName(), e->GetCompType(), *e->GetInterpolationMode(),
+          e->GetRows(), e->GetCols(), e->GetStartRow(), e->GetStartCol(),
+          DxilSignatureElement::kUndefinedID, e->GetSemanticIndexVec());
+      element->SetKind(e->GetKind());
+      target.AppendElement(std::move(element));
+    }
+  };
+  copy(dm.GetInputSignature(), hull.GetOutputSignature());
+  copy(dm.GetPatchConstOrPrimSignature(), hull.GetPatchConstOrPrimSignature());
+  auto position = dm.GetOutputSignature().CreateElement();
+  position->Initialize("SV_Position", CompType::getF32(),
+      DXIL::InterpolationMode::Linear, 1, 4, 0, 0,
+      DxilSignatureElement::kUndefinedID, {0});
+  position->SetKind(DXIL::SemanticKind::Position);
+  position->SetUsageMask(15);
+  dm.GetOutputSignature().AppendElement(std::move(position));
+  IRBuilder<> b(BasicBlock::Create(ctx, "entry", entry));
+  auto *store = dm.GetOP()->GetOpFunc(OpCode::StoreOutput, b.getFloatTy());
+  for (unsigned col = 0; col < 4; ++col)
+    b.CreateCall(store, {b.getInt32(unsigned(OpCode::StoreOutput)), b.getInt32(0),
+        b.getInt32(0), b.getInt8(col), ConstantFP::get(b.getFloatTy(), col == 3 ? 1 : 0)});
+  b.CreateRetVoid();
+  dm.CollectShaderFlagsForModule();
+  return module;
 }
 
 std::unique_ptr<llvm::Module> CreateGeometryCaptureModule(

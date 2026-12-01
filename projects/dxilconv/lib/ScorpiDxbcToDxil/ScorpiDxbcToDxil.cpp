@@ -2885,7 +2885,7 @@ static int CreateGeometryCaptureBinary(
     uint32_t vertices_per_primitive, int capture, uint32_t *vertex_stride, void **binary,
     size_t *binary_size, char *error_message, size_t error_message_size,
     ScorpiGeometryCaptureLayout *layout, bool compacted = false, unsigned tessellation_mode = 0,
-    uint32_t rasterized_stream = 0) {
+    uint32_t rasterized_stream = 0, bool patch_capture_domain = false) {
   SetError(error_message, error_message_size, "");
   if (!binary || !binary_size || !vertex_stride) return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
   *binary = nullptr;
@@ -2912,7 +2912,9 @@ static int CreateGeometryCaptureBinary(
     ScorpiInlineDxbcSubroutines(*dxil);
     phase = "generate capture IR";
     std::unique_ptr<llvm::Module> generated;
-    if (tessellation_mode == 7) {
+    if (patch_capture_domain) {
+      generated = scorpi::CreateGeometryPatchDomainModule(*dxil, error);
+    } else if (tessellation_mode == 7) {
       if(!scorpi::PrepareTessellationPixelPatchId(*dxil,register_space,error))throw std::runtime_error(error);
       generated=std::move(parsed.get());
     } else if (tessellation_mode == 5) {
@@ -2941,6 +2943,10 @@ static int CreateGeometryCaptureBinary(
       if (capture) {
         if (!scorpi::PrepareGeometryShaderCapture(*dxil, register_space, *layout, error,
             capture == 2 || capture == 3, capture == 1 || capture == 2)) throw std::runtime_error(error);
+        if (capture == SCORPI_GEOMETRY_CAPTURE_NO_RASTER &&
+            scorpi::GeometryInputPatchSize(*dxil) &&
+            !scorpi::PrepareGeometryPatchHullShader(*dxil, *layout, error))
+          throw std::runtime_error(error);
         generated = std::move(parsed.get());
       } else generated = scorpi::CreateGeometryCaptureModule(*dxil, register_space,
           layout->vertices_per_primitive, false, *vertex_stride, error, layout,
@@ -3005,6 +3011,13 @@ extern "C" int ScorpiCreateGeometryShaderCapture(
   uint32_t stride = 0;
   return CreateGeometryCaptureBinary(code, size, space, 0, capture,
       &stride, binary, binary_size, error, error_size, layout);
+}
+
+extern "C" int ScorpiCreateGeometryPatchDomainShader(const void *hull_code,
+    size_t hull_size, void **binary, size_t *binary_size, char *error, size_t error_size) {
+  uint32_t stride = 0;
+  return CreateGeometryCaptureBinary(hull_code, hull_size, 0, 0, 0,
+      &stride, binary, binary_size, error, error_size, nullptr, false, 0, 0, true);
 }
 
 extern "C" int ScorpiCreateCompactedGeometryReplayShader(
