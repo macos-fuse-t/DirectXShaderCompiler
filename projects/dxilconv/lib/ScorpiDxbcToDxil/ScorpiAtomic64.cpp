@@ -117,7 +117,9 @@ bool ScorpiHasAtomic64(Module &module) { return ScorpiClassifyAtomic64(module)!=
 
 bool ScorpiLowerAtomic64(DxilModule &dm, uint32_t lock_space,
                          const ScorpiTypedBufferBinding *bindings,
-                         size_t binding_count, bool native_minmax) {
+                         size_t binding_count, bool native_minmax,
+                         bool &emitted_native) {
+  emitted_native = false;
   std::vector<Instruction *> calls;
   for (auto &fn : *dm.GetModule()) for (auto &block : fn) for (auto &inst : block) {
     if (auto *call=dyn_cast<CallInst>(&inst)) {
@@ -260,6 +262,7 @@ bool ScorpiLowerAtomic64(DxilModule &dm, uint32_t lock_space,
       lockOffset = b.CreateMul(b.CreateAdd(stripe,b.getInt32(1)),b.getInt32(kWordBytes*SCORPI_ATOMIC64_WORDS_PER_STRIPE));
     }
     const bool native = native_minmax && call && NativeUnsignedMinMax(call, kind);
+    emitted_native |= native;
     Value *initialDone = b.getFalse();
     Value *nativeOperand = operand;
     // A result-unused min/max to a compile-time uniform location can be

@@ -491,6 +491,11 @@ SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiEmulateAtomic64WithOptions(const void *code, size_t size, uint32_t lock_space,
     const ScorpiTypedBufferBinding *bindings, size_t binding_count, int native_minmax,
     void **binary, size_t *binary_size, char *error, size_t error_size);
+/* emitted_native reports whether lowering emitted a guarded native min/max. */
+SCORPI_DXBC_TO_DXIL_EXPORT int
+ScorpiEmulateAtomic64WithNativeResult(const void *code, size_t size, uint32_t lock_space,
+    const ScorpiTypedBufferBinding *bindings, size_t binding_count, int native_minmax,
+    int *emitted_native, void **binary, size_t *binary_size, char *error, size_t error_size);
 
 SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiInspectAtomic64(const void *code, size_t size, int *required);

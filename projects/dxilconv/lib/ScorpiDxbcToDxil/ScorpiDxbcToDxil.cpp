@@ -2670,7 +2670,15 @@ extern "C" int ScorpiEmulateAtomic64(const void *code, size_t size, uint32_t loc
 extern "C" int ScorpiEmulateAtomic64WithOptions(const void *code, size_t size, uint32_t lock_space,
     const ScorpiTypedBufferBinding *bindings, size_t binding_count, int native_minmax,
     void **binary, size_t *binary_size, char *error, size_t error_size) {
+  return ScorpiEmulateAtomic64WithNativeResult(code, size, lock_space, bindings,
+      binding_count, native_minmax, nullptr, binary, binary_size, error, error_size);
+}
+
+extern "C" int ScorpiEmulateAtomic64WithNativeResult(const void *code, size_t size, uint32_t lock_space,
+    const ScorpiTypedBufferBinding *bindings, size_t binding_count, int native_minmax,
+    int *emitted_native, void **binary, size_t *binary_size, char *error, size_t error_size) {
   SetError(error, error_size, "");
+  if (emitted_native) *emitted_native = 0;
   if (!binary || !binary_size || !code || !size || (!bindings && binding_count))
     return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
   *binary = nullptr; *binary_size = 0;
@@ -2687,7 +2695,9 @@ extern "C" int ScorpiEmulateAtomic64WithOptions(const void *code, size_t size, u
     if (!parsed) throw std::runtime_error("invalid atomic shader bitcode");
     auto *dm = hlsl::DxilModule::TryGetDxilModule(parsed.get().get());
     if (!dm) throw std::runtime_error("missing atomic shader module");
-    if (!ScorpiLowerAtomic64(*dm, lock_space, bindings, binding_count, native_minmax!=0)) return SCORPI_DXBC_TO_DXIL_OK;
+    bool native = false;
+    if (!ScorpiLowerAtomic64(*dm, lock_space, bindings, binding_count, native_minmax != 0, native))
+      return SCORPI_DXBC_TO_DXIL_OK;
     if (llvm::verifyModule(*parsed.get(), &llvm::errs())) throw std::runtime_error("invalid atomic lowering IR");
     hlsl::DxilModule::ClearDxilMetadata(*parsed.get()); dm->EmitDxilMetadata();
     CComPtr<hlsl::AbstractMemoryStream> bitcode, output;
@@ -2704,6 +2714,7 @@ extern "C" int ScorpiEmulateAtomic64WithOptions(const void *code, size_t size, u
     ComputeHashRetail(static_cast<const uint8_t *>(result) + hashOffset,
         header->ContainerSizeInBytes - hashOffset, header->Hash.Digest);
     *binary = result; *binary_size = output->GetPtrSize();
+    if (emitted_native) *emitted_native = native;
     return SCORPI_DXBC_TO_DXIL_OK;
   } catch (const std::exception &exception) {
     SetError(error, error_size, exception.what());
