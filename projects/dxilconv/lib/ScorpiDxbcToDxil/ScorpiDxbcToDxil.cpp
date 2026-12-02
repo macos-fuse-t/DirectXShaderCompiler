@@ -2603,9 +2603,9 @@ static int InspectBindings(const void *code, size_t size,
           if (reflect_binding_policies && cls <= 1) {
             if (ScorpiRawHandleUsesAlignedLoad(*dm, call))
               fixed_requirements[{cls, space, slot}] |= SCORPI_SAMPLING_RAW_ALIGNED_16;
-            if (cls == 0 && ScorpiTextureHandleUsesOffsets(*dm, call))
-              fixed_requirements[{cls, space, slot}] |= SCORPI_SAMPLING_NATIVE_POW2_OFFSETS;
             if (cls == 0) {
+              const auto texture = ScorpiFixedTextureRequirements(*dm, call);
+              if (texture) fixed_requirements[{cls, space, slot}] |= texture;
               if (const auto *srv = GetFixedSrv(*dm, *call)) {
                 const auto layout = SingleSampleTextureRequirement(*srv);
                 if (layout) fixed_requirements[{cls, space, slot}] |= layout;

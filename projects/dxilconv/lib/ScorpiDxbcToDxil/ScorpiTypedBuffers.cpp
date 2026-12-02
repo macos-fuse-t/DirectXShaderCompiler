@@ -85,12 +85,8 @@ static bool IsSamplingOpcode(OpCode op) {
       Gather(op) || Comparison(op);
 }
 
-static bool HasFixedOffsetTexture(DxilModule &dm, CallInst *call, ResourceKind kind) {
-  if (!call->getType()->getStructElementType(0)->isFloatTy() ||
-      (kind != ResourceKind::Texture1D && kind != ResourceKind::Texture2D &&
-       kind != ResourceKind::Texture2DArray && kind != ResourceKind::Texture3D))
-    return false;
-  auto *handle = dyn_cast<CallInst>(call->getArgOperand(1));
+static bool HasFixedBinding(DxilModule &dm, Value *value, ResourceClass expected) {
+  auto *handle = dyn_cast<CallInst>(value);
   if (Opcode(handle) == OpCode::AnnotateHandle)
     handle = dyn_cast<CallInst>(handle->getArgOperand(1));
   const auto opcode = Opcode(handle);
@@ -98,16 +94,25 @@ static bool HasFixedOffsetTexture(DxilModule &dm, CallInst *call, ResourceKind k
     const auto *index = dyn_cast<ConstantInt>(handle->getArgOperand(3));
     const auto cls = cast<ConstantInt>(handle->getArgOperand(1))->getZExtValue();
     const auto id = cast<ConstantInt>(handle->getArgOperand(2))->getZExtValue();
-    if (!index || cls != unsigned(ResourceClass::SRV) || id >= dm.GetSRVs().size()) return false;
-    const auto &r = dm.GetSRV(id);
+    if (!index || cls != unsigned(expected)) return false;
+    const auto *r = expected == ResourceClass::Sampler ?
+        (id < dm.GetSamplers().size() ? static_cast<const DxilResourceBase *>(&dm.GetSampler(id)) : nullptr) :
+        (id < dm.GetSRVs().size() ? &dm.GetSRV(id) : nullptr);
     const auto slot = index->getZExtValue();
-    return slot >= r.GetLowerBound() && slot - r.GetLowerBound() < r.GetRangeSize();
+    return r && slot >= r->GetLowerBound() && slot - r->GetLowerBound() < r->GetRangeSize();
   }
   if (opcode != OpCode::CreateHandleFromBinding) return false;
   const auto *index = dyn_cast<ConstantInt>(handle->getArgOperand(2));
   const auto binding = resource_helper::loadBindingFromConstant(*cast<Constant>(handle->getArgOperand(1)));
-  return index && binding.resourceClass == unsigned(ResourceClass::SRV) &&
+  return index && binding.resourceClass == unsigned(expected) &&
       index->getZExtValue() >= binding.rangeLowerBound && index->getZExtValue() <= binding.rangeUpperBound;
+}
+
+static bool HasFixedOffsetTexture(DxilModule &dm, CallInst *call, ResourceKind kind) {
+  return call->getType()->getStructElementType(0)->isFloatTy() &&
+      (kind == ResourceKind::Texture1D || kind == ResourceKind::Texture2D ||
+       kind == ResourceKind::Texture2DArray || kind == ResourceKind::Texture3D) &&
+      HasFixedBinding(dm, call->getArgOperand(1), ResourceClass::SRV);
 }
 
 // This GPU's native minimum-LOD operand is quantized to sixteenths. Exact
@@ -941,20 +946,26 @@ public:
     for (auto *user : originalUsers) user->replaceUsesOfWith(call, result);
   }
 
-  void RewriteCubeSample(CallInst *call,ResourceKind kind) {
+  void RewriteCubeSample(CallInst *call, ResourceKind kind, uint32_t mipZeroFilter) {
     std::set<Value *> seen;
     const bool minmaxFiltering = bindingPolicy ?
         (SamplingRequirements(dm, call->getArgOperand(2), policy, policyCount, seen) & SCORPI_SAMPLING_REDUCTION) != 0 : this->minmaxFiltering;
     std::vector<User*> originalUsers(call->user_begin(),call->user_end());
     const auto opcode=Opcode(call);
     const bool implicit=Implicit(opcode),gather=Gather(opcode),comparison=Comparison(opcode);
+    const bool mipZero = mipZeroFilter != 0;
+    const bool pointAtMipZero = mipZeroFilter == SCORPI_SAMPLING_CUBE_COMPARE_MIP0_POINT;
     // Keep the exact gradient and comparison paths. Resource and sampler
     // fallbacks use their original cube footprint without a second mip selection.
     const bool seams = !gather && (opcode == OpCode::SampleGrad || comparison) &&
         call->getType()->getStructElementType(0)->isFloatTy();
     auto *texture=call->getArgOperand(1),*sampler=call->getArgOperand(2);
-    auto *state=Word(sampler,2),*minimum=Word(sampler,5),*maximum=Word(sampler,3),*bias=Word(sampler,4);
-    auto *resourceMinimum=Word(texture,4),*mapping=Word(texture,5);
+    auto *state=Word(sampler,2);
+    auto *minimum=mipZero ? nullptr : Word(sampler,5);
+    auto *maximum=mipZero ? nullptr : Word(sampler,3);
+    auto *bias=mipZero ? nullptr : Word(sampler,4);
+    auto *resourceMinimum=mipZero ? ConstantInt::get(Type::getInt32Ty(call->getContext()),0) : Word(texture,4);
+    auto *mapping=mipZero ? nullptr : Word(texture,5);
     // Cube sampling needs D3D's face and mip rules as well as sparse
     // residency and explicit LOD clamps.
     const bool comparisonSample = opcode == OpCode::SampleCmp || opcode == OpCode::SampleCmpLevelZero;
@@ -991,7 +1002,7 @@ public:
     Value *uv[2]={b.CreateFMul(b.CreateFAdd(b.CreateFDiv(sc,ma),f(1)),f(.5)),b.CreateFMul(b.CreateFAdd(b.CreateFDiv(tc,ma),f(1)),f(.5))};
     auto *dims=Call(b,OpCode::GetDimensions,b.getInt32Ty(),{texture,b.getInt32(0)});
     Value *lod=(gather||comparison)?f(0):call->getArgOperand(10);
-    if(opcode==OpCode::SampleGrad || implicit){
+    if(!mipZero && (opcode==OpCode::SampleGrad || implicit)){
       Value *length[2];auto *scale=b.CreateFMul(b.CreateUIToFP(b.CreateExtractValue(dims,0),b.getFloatTy()),f(.5));
       for(unsigned axis=0;axis<2;++axis){
         Value *g[3];for(unsigned c=0;c<3;++c)g[c]=implicit?static_cast<Value*>(unary(axis?OpCode::DerivCoarseY:OpCode::DerivCoarseX,d[c])):call->getArgOperand(10+axis*3+c);
@@ -1018,14 +1029,14 @@ public:
     Value *ordinary=(!minmaxFiltering||comparison||gather)?b.getTrue():b.CreateICmpEQ(b.CreateAnd(state,b.getInt32(0x180)),b.getInt32(0));
     auto *resMin=b.CreateBitCast(resourceMinimum,b.getFloatTy());Value *accessMin=resMin;
     if(ClampOperand(opcode)){unsigned at=opcode==OpCode::SampleGrad?16:(opcode==OpCode::SampleBias||opcode==OpCode::SampleCmp)?11:10;if(!isa<UndefValue>(call->getArgOperand(at)))accessMin=max(accessMin,call->getArgOperand(at));}
-    auto *viewDims=Call(b,OpCode::GetDimensions,b.getInt32Ty(),{texture,b.getInt32(0)});
-    auto *last=b.CreateUIToFP(b.CreateSub(b.CreateExtractValue(viewDims,3),b.getInt32(1)),b.getFloatTy());
-    auto *empty=b.CreateFCmpOGT(accessMin,last);
+    auto *viewDims=pointAtMipZero ? nullptr : Call(b,OpCode::GetDimensions,b.getInt32Ty(),{texture,b.getInt32(0)});
+    auto *last=mipZero ? f(0) : b.CreateUIToFP(b.CreateSub(b.CreateExtractValue(viewDims,3),b.getInt32(1)),b.getFloatTy());
+    auto *empty=mipZero ? b.getFalse() : b.CreateFCmpOGT(accessMin,last);
     if(gather)empty=b.CreateOr(empty,b.CreateFCmpOGE(accessMin,f(1)));
     Value *precision = b.getFalse();
     if (preciseClamp) { auto *scaled=b.CreateFMul(accessMin,f(16)); precision=b.CreateAnd(b.CreateFCmpOGT(accessMin,f(0)),b.CreateFCmpONE(scaled,unary(OpCode::Round_ni,scaled))); }
-    auto *otherFallback=b.CreateOr(precision,b.CreateOr(b.CreateAnd(ordinary,b.CreateOr(b.CreateFCmpOGT(resMin,f(0)),b.CreateICmpNE(Word(texture,0),b.getInt32(0)))),minmaxFiltering?b.CreateICmpNE(b.CreateAnd(state,b.getInt32(0x100)),b.getInt32(0)):b.getFalse()));
-    if(seams&&comparison){
+    auto *otherFallback=mipZero ? b.getFalse() : b.CreateOr(precision,b.CreateOr(b.CreateAnd(ordinary,b.CreateOr(b.CreateFCmpOGT(resMin,f(0)),b.CreateICmpNE(Word(texture,0),b.getInt32(0)))),minmaxFiltering?b.CreateICmpNE(b.CreateAnd(state,b.getInt32(0x100)),b.getInt32(0)):b.getFalse()));
+    if(!mipZero&&seams&&comparison){
       auto *modes=b.CreateAnd(state,b.getInt32(0x14));
       auto *mixed=b.CreateOr(b.CreateICmpEQ(modes,b.getInt32(4)),b.CreateICmpEQ(modes,b.getInt32(16)));
       otherFallback=b.CreateOr(otherFallback,b.CreateOr(mixed,b.CreateOr(b.CreateICmpNE(bias,b.getInt32(0)),b.CreateICmpUGT(b.CreateExtractValue(viewDims,3),b.getInt32(1)))));
@@ -1041,28 +1052,46 @@ public:
       auto *major=max(ax,max(ay,az));
       auto *x=b.CreateFCmpOEQ(ax,major),*y=b.CreateFCmpOEQ(ay,major),*z=b.CreateFCmpOEQ(az,major);
       tie=b.CreateOr(b.CreateAnd(x,b.CreateOr(y,z)),b.CreateAnd(y,z));
-      auto *mayLinear=b.CreateICmpNE(b.CreateAnd(state,b.getInt32(0x14)),b.getInt32(0));
-      auto *mipChain=b.CreateICmpUGT(b.CreateExtractValue(viewDims,3),b.getInt32(1));
       calculate=BasicBlock::Create(call->getContext(),"scorpi.cube.footprint",fn,reduce);
-      b.CreateCondBr(b.CreateOr(otherFallback,b.CreateOr(mipChain,b.CreateOr(mayLinear,tie))),calculate,normal);
+      if (pointAtMipZero) b.CreateCondBr(tie,calculate,normal);
+      else if (mipZero) {
+        // A bilinear footprint fits when the next-largest component projects
+        // at least half a texel inside the face. Leave a small rounding margin
+        // and defer face projection until an edge actually needs correction.
+        auto *minor=max(min(ax,ay),min(max(ax,ay),az));
+        auto *width=b.CreateUIToFP(b.CreateExtractValue(viewDims,0),b.getFloatTy());
+        auto *margin=b.CreateFMul(major,b.CreateFDiv(f(1.000244140625),width));
+        auto *interior=b.CreateFCmpOGT(b.CreateFSub(major,minor),margin);
+        b.CreateCondBr(interior,normal,calculate);
+      } else {
+        auto *mayLinear=b.CreateICmpNE(b.CreateAnd(state,b.getInt32(0x14)),b.getInt32(0));
+        auto *mipChain=b.CreateICmpUGT(b.CreateExtractValue(viewDims,3),b.getInt32(1));
+        b.CreateCondBr(b.CreateOr(otherFallback,b.CreateOr(mipChain,b.CreateOr(mayLinear,tie))),calculate,normal);
+      }
     }else b.CreateCondBr(otherFallback,calculate,normal);
     SinkFootprint(footprint,calculate);
     b.SetInsertPoint(calculate);
-    lod=b.CreateFAdd(lod,b.CreateBitCast(bias,b.getFloatTy()));
-    lod=max(max(min(lod,b.CreateBitCast(maximum,b.getFloatTy())),b.CreateBitCast(minimum,b.getFloatTy())),accessMin);
-    // D3D samples with fixed-point LOD precision (at least 8 fraction bits).
-    // Use 16 bits so derivative noise cannot flip exact filter/mip boundaries.
-    lod=b.CreateFMul(unary(OpCode::Round_ne,b.CreateFMul(lod,f(65536))),f(1.0/65536));
+    if (!mipZero) {
+      lod=b.CreateFAdd(lod,b.CreateBitCast(bias,b.getFloatTy()));
+      lod=max(max(min(lod,b.CreateBitCast(maximum,b.getFloatTy())),b.CreateBitCast(minimum,b.getFloatTy())),accessMin);
+      // D3D samples with fixed-point LOD precision (at least 8 fraction bits).
+      // Use 16 bits so derivative noise cannot flip exact filter/mip boundaries.
+      lod=b.CreateFMul(unary(OpCode::Round_ne,b.CreateFMul(lod,f(65536))),f(1.0/65536));
+    }
     auto *filterLod=lod;
     lod=min(max(lod,f(0)),last);
     if(gather)lod=f(0);
     Value *mipLinear=gather?b.getFalse():b.CreateICmpNE(b.CreateAnd(state,b.getInt32(1)),b.getInt32(0));
-    Value *linear=gather?b.getTrue():b.CreateICmpNE(b.CreateAnd(state,b.CreateSelect(b.CreateFCmpOGT(filterLod,f(0)),b.getInt32(16),b.getInt32(4))),b.getInt32(0));
+    Value *linear=mipZero ? b.getInt1(!pointAtMipZero) : gather?b.getTrue():b.CreateICmpNE(b.CreateAnd(state,b.CreateSelect(b.CreateFCmpOGT(filterLod,f(0)),b.getInt32(16),b.getInt32(4))),b.getInt32(0));
     auto *isMin=b.CreateICmpEQ(b.CreateAnd(state,b.getInt32(0x180)),b.getInt32(0x100));
     auto *base=unary(OpCode::Round_ni,lod);auto *mf=b.CreateSelect(mipLinear,b.CreateFSub(lod,base),f(0));
-    auto *mip0=b.CreateFPToUI(b.CreateSelect(mipLinear,base,unary(OpCode::Round_ni,b.CreateFAdd(lod,f(.5)))),b.getInt32Ty());
+    Value *mip0=mipZero?b.getInt32(0):b.CreateFPToUI(b.CreateSelect(mipLinear,base,unary(OpCode::Round_ni,b.CreateFAdd(lod,f(.5)))),b.getInt32Ty());
+    if (mipZero) mf=f(0);
     auto *more=b.CreateFCmpOGT(mf,f(0));
-    if(seams){
+    if(mipZero){
+      b.CreateBr(reduce);
+      b.SetInsertPoint(reduce);
+    }else if(seams){
       auto *coarse=b.CreateAdd(mip0,b.CreateZExt(more,b.getInt32Ty()));
       auto *size=Call(b,OpCode::GetDimensions,b.getInt32Ty(),{texture,coarse});
       auto *n=b.CreateUIToFP(b.CreateExtractValue(size,0),b.getFloatTy());
@@ -1086,9 +1115,9 @@ public:
     auto *element=call->getType()->getStructElementType(0);
     auto combine=[&](Value *a,Value *z)->Value*{return b.CreateSelect(isMin,Call(b,OpCode::FMin,element,{a,z}),Call(b,OpCode::FMax,element,{a,z}));};
     Value *result=UndefValue::get(call->getType());
-    for(unsigned m=0;m<(gather?1u:2u);++m){
+    for(unsigned m=0;m<(gather||mipZero?1u:2u);++m){
       auto *level=m?b.CreateAdd(mip0,b.CreateZExt(more,b.getInt32Ty())):mip0;
-      auto *size=Call(b,OpCode::GetDimensions,b.getInt32Ty(),{texture,level});auto *n=b.CreateUIToFP(b.CreateExtractValue(size,0),b.getFloatTy());
+      auto *size=mipZero ? dims : Call(b,OpCode::GetDimensions,b.getInt32Ty(),{texture,level});auto *n=b.CreateUIToFP(b.CreateExtractValue(size,0),b.getFloatTy());
       Value *start[2],*fraction[2];for(unsigned a=0;a<2;++a){auto *coord=b.CreateFSub(b.CreateFMul(uv[a],n),b.CreateSelect(linear,f(.5),f(0)));start[a]=unary(OpCode::Round_ni,coord);fraction[a]=b.CreateSelect(linear,b.CreateFSub(coord,start[a]),f(0));
         // Point sampling clamps to the selected primary face. Only linear
         // footprints spill into adjacent faces.
@@ -1098,16 +1127,23 @@ public:
       auto sample=[&](Value *sampleFace,Value **dir)->Value*{
         auto *denom=max(dot(sampleFace,0,dir),f(1e-20));Value *st[2],*indices[2];
         for(unsigned a=0;a<2;++a){auto *coord=b.CreateFMul(b.CreateFAdd(b.CreateFDiv(dot(sampleFace,a+1,dir),denom),f(1)),b.CreateFMul(n,f(.5)));
-          auto *index=min(max(unary(OpCode::Round_ni,coord),f(0)),b.CreateFSub(n,f(1)));indices[a]=b.CreateFPToUI(index,b.getInt32Ty());st[a]=b.CreateFSub(b.CreateFDiv(b.CreateFMul(b.CreateFAdd(index,f(.5)),f(2)),n),f(1));}
+          auto *index=min(max(unary(OpCode::Round_ni,coord),f(0)),b.CreateFSub(n,f(1)));if(!mipZero)indices[a]=b.CreateFPToUI(index,b.getInt32Ty());st[a]=b.CreateFSub(b.CreateFDiv(b.CreateFMul(b.CreateFAdd(index,f(.5)),f(2)),n),f(1));}
         Value *center[3];direction(sampleFace,st[0],st[1],center);
         Value *layer=kind==ResourceKind::TextureCubeArray?call->getArgOperand(6):UndefValue::get(b.getFloatTy());
         Value *value=(gather||nativeColor)?static_cast<Value*>(UndefValue::get(call->getType())):Call(b,OpCode::SampleLevel,element,{texture,point,center[0],center[1],center[2],layer,
           UndefValue::get(b.getInt32Ty()),UndefValue::get(b.getInt32Ty()),UndefValue::get(b.getInt32Ty()),b.CreateUIToFP(level,b.getFloatTy())});
+        if (mipZero) return b.CreateInsertValue(value,b.getInt32(1),4);
         Value *slice=sampleFace;
         if(kind==ResourceKind::TextureCubeArray){auto *lastCube=b.CreateUIToFP(b.CreateSub(b.CreateExtractValue(dims,2),b.getInt32(1)),b.getFloatTy());auto *cube=b.CreateFPToUI(min(max(unary(OpCode::Round_ne,layer),f(0)),lastCube),b.getInt32Ty());slice=b.CreateAdd(slice,b.CreateMul(cube,b.getInt32(6)));}
         return b.CreateInsertValue(value,b.CreateZExt(TextureResident(b,texture,level,indices[0],indices[1],slice),b.getInt32Ty()),4);
       };
-      {
+      if (pointAtMipZero) {
+        auto *selected = sample(face,d);
+        auto *depth = b.CreateExtractValue(selected,0);
+        auto *compared = Compare(b,state,call->getArgOperand(10),depth);
+        for (unsigned c=0;c<4;++c) result=b.CreateInsertValue(result,compared,c);
+        result=b.CreateInsertValue(result,b.CreateExtractValue(selected,4),4);
+      } else {
         SampleTapLoop taps(b,result,4,after);
         auto *tap=taps.index;
         Value *index[2],*outside[2],*st[2],*sign[2];Value *weight=m?static_cast<Value*>(mf):b.CreateFSub(f(1),mf);
@@ -1119,7 +1155,35 @@ public:
         Value *edge[3],*nx[3],*ny[3];direction(face,st[0],st[1],edge);
         for(unsigned a=0;a<3;++a){nx[a]=b.CreateFMul(sign[0],basisValue(face,1,a));ny[a]=b.CreateFMul(sign[1],basisValue(face,2,a));}
         auto *fx=faceOf(nx),*fy=faceOf(ny);auto *selected=b.CreateSelect(corner,face,b.CreateSelect(outside[0],fx,b.CreateSelect(outside[1],fy,face)));
-        auto *v=sample(selected,edge),*x=sample(fx,edge),*y=sample(fy,edge);
+        auto *v=sample(selected,edge);
+        if (mipZero) {
+          auto compareDepth = [&](Value *depth) { return Compare(b,state,call->getArgOperand(10),b.CreateExtractValue(depth,0)); };
+          auto *value=compareDepth(v);
+          auto *nonCorner=b.GetInsertBlock();
+          auto *cornerBlock=BasicBlock::Create(call->getContext(),"scorpi.cube.corner",fn,after);
+          auto *weightedBlock=BasicBlock::Create(call->getContext(),"scorpi.cube.weight",fn,after);
+          b.CreateCondBr(corner,cornerBlock,weightedBlock);
+          b.SetInsertPoint(cornerBlock);
+          auto *x=compareDepth(sample(fx,edge)),*y=compareDepth(sample(fy,edge));
+          auto *average=b.CreateFDiv(b.CreateFAdd(value,b.CreateFAdd(x,y)),f(3));
+          b.CreateBr(weightedBlock);
+          b.SetInsertPoint(weightedBlock);
+          auto *texel=b.CreatePHI(b.getFloatTy(),2);
+          texel->addIncoming(value,nonCorner);
+          texel->addIncoming(average,cornerBlock);
+          auto *weighted=b.CreateFMul(texel,weight);
+          auto *previous=b.CreateExtractValue(result,0);
+          auto *sum=b.CreateFAdd(previous,weighted);
+          auto *updated=b.CreateSelect(active,sum,previous);
+          updated=b.CreateSelect(b.CreateICmpEQ(tap,b.getInt32(0)),weighted,updated);
+          result=b.CreateInsertValue(result,updated,0);
+          taps.End(b,result);
+          auto *compared=b.CreateExtractValue(result,0);
+          for (unsigned c=1;c<4;++c) result=b.CreateInsertValue(result,compared,c);
+          result=b.CreateInsertValue(result,b.getInt32(1),4);
+          continue;
+        }
+        auto *x=sample(fx,edge),*y=sample(fy,edge);
         for(unsigned c=0;c<4;++c){
           if(gather||nativeColor){result=b.CreateInsertValue(result,b.CreateExtractValue(call,c),c);continue;}
           Value *value=b.CreateExtractValue(v,c),*xc=b.CreateExtractValue(x,c),*yc=b.CreateExtractValue(y,c);
@@ -1145,8 +1209,10 @@ public:
       auto *value = builder.CreateSelect(builder.CreateICmpEQ(selector,builder.getInt32(5)),one,Constant::getNullValue(element));
       return comparison ? Compare(builder,state,call->getArgOperand(10),value) : value;
     };
-    Value *emptyComparison = comparison ? emptyValue(b,0) : nullptr;
-    for(unsigned c=0;c<4;++c){auto *defaultValue=comparison?emptyComparison:emptyValue(b,c);result=b.CreateInsertValue(result,b.CreateSelect(empty,defaultValue,b.CreateExtractValue(result,c)),c);}
+    if (!mipZero) {
+      Value *emptyComparison = comparison ? emptyValue(b,0) : nullptr;
+      for(unsigned c=0;c<4;++c){auto *defaultValue=comparison?emptyComparison:emptyValue(b,c);result=b.CreateInsertValue(result,b.CreateSelect(empty,defaultValue,b.CreateExtractValue(result,c)),c);}
+    }
     auto *reducedExit=b.GetInsertBlock();
     b.CreateBr(after);
     b.SetInsertPoint(reducedExit->getTerminator());
@@ -1177,10 +1243,11 @@ public:
       native=UndefValue::get(call->getType());for(unsigned c=0;c<4;++c)native=joined.CreateInsertValue(native,components[c],c);native=joined.CreateInsertValue(native,joined.getInt32(1),4);joined.CreateBr(after);
       normalResult.SetInsertPoint(nativeExit->getTerminator());
     }
-    Value *normalEmptyComparison = comparison ? emptyValue(normalResult,0) : nullptr;
+    Value *normalEmptyComparison = comparison && !mipZero ? emptyValue(normalResult,0) : nullptr;
     for(unsigned c=0;c<5;++c){auto *type=call->getType()->getStructElementType(c);auto *phi=PHINode::Create(type,3,"scorpi.cube.component",&*after->begin());
       Value *normalValue=normalResult.getInt32(1);
-      if(c<4){auto *defaultValue=comparison?normalEmptyComparison:emptyValue(normalResult,c);
+      if(c<4 && mipZero) normalValue=normalResult.CreateExtractValue(native,c);
+      else if(c<4){auto *defaultValue=comparison?normalEmptyComparison:emptyValue(normalResult,c);
         normalValue=normalResult.CreateSelect(empty,defaultValue,normalResult.CreateExtractValue(native,c));}
       phi->addIncoming(normalValue,nativeExit);phi->addIncoming(c==4?b.CreateSelect(empty,b.getInt32(1),b.CreateExtractValue(result,c)):b.CreateExtractValue(result,c),reducedExit);phi->addIncoming(c==4?static_cast<Value*>(b.getInt32(1)):Constant::getNullValue(type),missing);assembled=merged.CreateInsertValue(assembled,phi,c);}
     for(auto *user:originalUsers)user->replaceUsesOfWith(call,assembled);
@@ -1198,7 +1265,34 @@ public:
         (samplerRequirements & SCORPI_SAMPLING_REDUCTION) != 0 : this->minmaxFiltering;
     const bool customBorder = samplerRequirements & SCORPI_SAMPLING_CUSTOM_BORDER;
     const bool pixelCoordinates = samplerRequirements & SCORPI_SAMPLING_PIXEL_COORDINATES;
-    if(kind==ResourceKind::TextureCube || kind==ResourceKind::TextureCubeArray){RewriteCubeSample(call,kind);return;}
+    if(kind==ResourceKind::TextureCube || kind==ResourceKind::TextureCubeArray){
+      uint32_t filter = samplerRequirements & SCORPI_SAMPLING_CUBE_COMPARE_MIP0_FILTER;
+      const auto op = Opcode(call);
+      if (filter && filter != SCORPI_SAMPLING_CUBE_COMPARE_MIP0_FILTER && specializeSamplers &&
+          (op == OpCode::SampleCmp || op == OpCode::SampleCmpLevelZero) &&
+          call->getType()->getStructElementType(0)->isFloatTy() &&
+          HasFixedBinding(dm, call->getArgOperand(1), ResourceClass::SRV) &&
+          HasFixedBinding(dm, call->getArgOperand(2), ResourceClass::Sampler)) {
+        policySeen.clear();
+        const auto textureRequirements = SamplingRequirements(dm, call->getArgOperand(1), policy, policyCount, policySeen);
+        const auto *clamp = op == OpCode::SampleCmp ? call->getArgOperand(11) : nullptr;
+        const auto *constant = dyn_cast_or_null<ConstantFP>(clamp);
+        const bool zeroClamp = !clamp || isa<UndefValue>(clamp) || (constant && constant->isZero());
+        const bool readsStatus = std::any_of(call->user_begin(), call->user_end(), [](User *user) {
+          const auto *extract = dyn_cast<ExtractValueInst>(user);
+          return !extract || (*extract->idx_begin() == 4 && !extract->use_empty());
+        });
+        const bool mipZero = op == OpCode::SampleCmpLevelZero ||
+            (textureRequirements & SCORPI_SAMPLING_CUBE_COMPARE_SINGLE_MIP);
+        if (zeroClamp && !readsStatus && mipZero && !customBorder && !pixelCoordinates &&
+            !(textureRequirements & (SCORPI_SAMPLING_RESOURCE_MIN_LOD | SCORPI_SAMPLING_SPARSE))) {
+          RewriteCubeSample(call,kind,filter);
+          return;
+        }
+      }
+      RewriteCubeSample(call,kind,0);
+      return;
+    }
     std::vector<User*> originalUsers(call->user_begin(),call->user_end());
     const auto opcode = Opcode(call);
     const bool implicit = Implicit(opcode),gather=Gather(opcode),comparison=Comparison(opcode);
@@ -2502,21 +2596,27 @@ bool ScorpiRawHandleUsesAlignedLoad(DxilModule &dm, CallInst *handle) {
   return false;
 }
 
-bool ScorpiTextureHandleUsesOffsets(DxilModule &dm, CallInst *handle) {
-  const auto usesOffsets = [&](User *user, Value *texture) {
+uint32_t ScorpiFixedTextureRequirements(DxilModule &dm, CallInst *handle) {
+  uint32_t requirements = 0;
+  const auto inspect = [&](User *user, Value *texture) {
     auto *sample = dyn_cast<CallInst>(user);
-    if (!IsSamplingOpcode(Opcode(sample)) || sample->getArgOperand(1) != texture) return false;
+    const auto op = Opcode(sample);
+    if (!IsSamplingOpcode(op) || sample->getArgOperand(1) != texture) return;
     std::set<Value *> seen;
     const auto kind = Kind(texture, dm, seen);
-    return SampleOffsetAxes(sample, kind) && HasFixedOffsetTexture(dm, sample, kind);
+    if (SampleOffsetAxes(sample, kind) && HasFixedOffsetTexture(dm, sample, kind))
+      requirements |= SCORPI_SAMPLING_NATIVE_POW2_OFFSETS;
+    if (op == OpCode::SampleCmp && (kind == ResourceKind::TextureCube || kind == ResourceKind::TextureCubeArray) &&
+        HasFixedBinding(dm, texture, ResourceClass::SRV))
+      requirements |= SCORPI_SAMPLING_CUBE_COMPARE_SINGLE_MIP;
   };
   for (auto *user : handle->users()) {
-    if (usesOffsets(user, handle)) return true;
+    inspect(user, handle);
     if (Opcode(user) != OpCode::AnnotateHandle) continue;
     for (auto *sample : user->users())
-      if (usesOffsets(sample, user)) return true;
+      inspect(sample, user);
   }
-  return false;
+  return requirements;
 }
 
 uint32_t ScorpiSamplerRequirements(DxilModule &dm, bool reflectOffsetTextures) {
@@ -2526,6 +2626,13 @@ uint32_t ScorpiSamplerRequirements(DxilModule &dm, bool reflectOffsetTextures) {
     const auto op = Opcode(call);
     if (op == OpCode::SampleCmpLevelZero)
       requirements |= SCORPI_SAMPLING_COMPARISON_ZERO_LOD | SCORPI_SAMPLING_COMPARISON_LEVEL_SOFTWARE;
+    if ((op == OpCode::SampleCmp || op == OpCode::SampleCmpLevelZero) &&
+        !(requirements & SCORPI_SAMPLING_CUBE_COMPARE_MIP0_FILTER)) {
+      std::set<Value *> seen;
+      const auto kind = Kind(call->getArgOperand(1), dm, seen);
+      if (kind == ResourceKind::TextureCube || kind == ResourceKind::TextureCubeArray)
+        requirements |= SCORPI_SAMPLING_CUBE_COMPARE_MIP0_FILTER;
+    }
     if (IsSamplingOpcode(op) &&
         (reflectOffsetTextures || (requirements & SCORPI_SAMPLING_OFFSET_ADDRESSING) != SCORPI_SAMPLING_OFFSET_ADDRESSING)) {
       std::set<Value *> seen;
