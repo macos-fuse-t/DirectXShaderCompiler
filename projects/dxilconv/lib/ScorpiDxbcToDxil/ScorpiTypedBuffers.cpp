@@ -494,6 +494,14 @@ public:
     return words[key] = Load(b, metadata, b.CreateAdd(offset, b.getInt32(word * 4)));
   }
 
+  void RewriteLogicalSampleCount(ExtractValueInst *count) {
+    auto *query = cast<CallInst>(count->getAggregateOperand());
+    // D3D11 can bind single-sample storage to a multisampled shader view.
+    // The native texture query uses the shader's declared texture type.
+    count->replaceAllUsesWith(Word(query->getArgOperand(1), SCORPI_TEXTURE_SAMPLE_COUNT_WORD));
+    count->eraseFromParent();
+  }
+
   void Rewrite(CallInst *call, bool mayBeRGB32, bool extendedPrefix, bool nativeAddressing) {
     auto *handle = call->getArgOperand(1);
     auto *word = Word(handle, 5);
@@ -2575,6 +2583,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
   std::vector<CallInst *> feedbackChecks;
   std::vector<CallInst *> nullBufferAccesses;
   std::vector<CallInst *> appendStores;
+  std::vector<ExtractValueInst *> textureSampleCounts;
   const bool loweredIntegerArithmetic = LowerExtendedIntegerArithmetic(dm);
   const bool fixedTrig = FixNonfiniteTrig(dm);
   const bool flushedMath = FlushFp32Math(dm, options);
@@ -2638,6 +2647,14 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
         op != OpCode::AtomicBinOp && op != OpCode::AtomicCompareExchange) continue;
     std::set<Value *> seen;
     const auto kind = Kind(call->getArgOperand(1), dm, seen);
+    if (op == OpCode::GetDimensions && (options & SCORPI_SHADER_LOGICAL_TEXTURE_SAMPLES) &&
+        (kind == ResourceKind::Texture2DMS || kind == ResourceKind::Texture2DMSArray)) {
+      for (auto *user : call->users()) {
+        auto *extract = dyn_cast<ExtractValueInst>(user);
+        if (extract && extract->getNumIndices() == 1 && *extract->idx_begin() == 3 && !extract->use_empty())
+          textureSampleCounts.push_back(extract);
+      }
+    }
     if (op == OpCode::GetDimensions &&
         (kind == ResourceKind::RawBuffer || kind == ResourceKind::StructuredBuffer)) {
       bool rootDescriptor = false;
@@ -2769,7 +2786,8 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
   gradientBiasSamples.erase(std::remove_if(gradientBiasSamples.begin(),gradientBiasSamples.end(),
       [&](CallInst *call){return cubeGradients.count(call)!=0;}),gradientBiasSamples.end());
   if (rawLoads.empty() && calls.empty() && samples.empty() && textureLoads.empty() && bufferLoads.empty() &&
-      nullBufferAccesses.empty() && appendStores.empty() && pointCubeSamples.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || fixedTrig || loweredIntegerArithmetic;
+      nullBufferAccesses.empty() && appendStores.empty() && textureSampleCounts.empty() &&
+      pointCubeSamples.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || fixedTrig || loweredIntegerArithmetic;
   // Only statuses whose producers are replaced use our canonical 0/1 ABI.
   // Leave unrelated instructions' opaque statuses to the native converter.
   for(auto *check:feedbackChecks){
@@ -2818,10 +2836,12 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
       Lowering::ReplaceStatus(call, ConstantInt::getTrue(call->getContext()));
       return true;
     }), bufferLoads.end());
-  if (!calls.empty() || !samples.empty() || !textureLoads.empty() || !bufferLoads.empty() || !pointCubeSamples.empty() || !gradientBiasSamples.empty() || !computeLODs.empty()) {
+  if (!calls.empty() || !samples.empty() || !textureLoads.empty() || !bufferLoads.empty() ||
+      !textureSampleCounts.empty() || !pointCubeSamples.empty() || !gradientBiasSamples.empty() || !computeLODs.empty()) {
     if (space == UINT32_MAX)
       throw std::runtime_error("typed-buffer metadata root binding missing");
     Lowering lowering(dm, bindings, count, space, selfOffset, options, policy, policyCount);
+    for (auto *count : textureSampleCounts) lowering.RewriteLogicalSampleCount(count);
     for (auto *call : bufferLoads) lowering.RewriteBufferStatus(call);
     for (auto *call : calls) lowering.Rewrite(call,
         (options & SCORPI_SHADER_TYPED_DIMENSIONS_ONLY) &&
