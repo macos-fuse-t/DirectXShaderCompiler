@@ -582,6 +582,31 @@ public:
     return b.CreateUIToFP(result,value->getType());
   }
 
+  void CubeFootprint(IRBuilder<> &b, Value **coord, Value *gradient[2][3], Value *width, Value **length) {
+    auto f = [&](double x) { return ConstantFP::get(b.getFloatTy(), x); };
+    auto op = [&](OpCode code, Value *x) { return Call(b, code, b.getFloatTy(), {x}); };
+    auto max = [&](Value *x, Value *y) { return Call(b, OpCode::FMax, b.getFloatTy(), {x, y}); };
+    auto *ax = op(OpCode::FAbs, coord[0]), *ay = op(OpCode::FAbs, coord[1]), *az = op(OpCode::FAbs, coord[2]);
+    auto *z = b.CreateAnd(b.CreateFCmpOGE(az, ax), b.CreateFCmpOGE(az, ay));
+    auto *y = b.CreateAnd(b.CreateNot(z), b.CreateFCmpOGE(ay, ax));
+    auto choose = [&](Value **v) { return b.CreateSelect(z, v[2], b.CreateSelect(y, v[1], v[0])); };
+    auto *major = op(OpCode::FAbs, choose(coord));
+    auto *sign = b.CreateSelect(b.CreateFCmpOLT(choose(coord), f(0)), f(-1), f(1));
+    Value *uv[2] = {b.CreateSelect(b.CreateOr(z, y), coord[0], coord[2]), b.CreateSelect(y, coord[2], coord[1])};
+    auto *scale = b.CreateFMul(b.CreateUIToFP(width, b.getFloatTy()), f(.5));
+    auto *denominator = max(b.CreateFMul(major, major), f(1e-30));
+    for (unsigned axis = 0; axis < 2; ++axis) {
+      auto *dm = b.CreateFMul(choose(gradient[axis]), sign);
+      Value *g[2] = {b.CreateSelect(b.CreateOr(z, y), gradient[axis][0], gradient[axis][2]),
+                     b.CreateSelect(y, gradient[axis][2], gradient[axis][1])};
+      for (unsigned c = 0; c < 2; ++c) {
+        auto *d = b.CreateFMul(
+            scale, b.CreateFDiv(b.CreateFSub(b.CreateFMul(g[c], major), b.CreateFMul(uv[c], dm)), denominator));
+        length[axis] = b.CreateFAdd(length[axis], b.CreateFMul(d, d));
+      }
+    }
+  }
+
   // Metal's texture LOD query is fragment-only. Keep the workaround local to
   // CalculateLOD in compute: native quad derivatives and texture dimensions
   // form the footprint, while the existing sampler metadata supplies D3D's
@@ -614,26 +639,7 @@ public:
     Value *length[2] = {f(0), f(0)};
     Value *scaled[2][3] = {{f(0), f(0), f(0)}, {f(0), f(0), f(0)}};
     if (cube) {
-      auto *ax = op(OpCode::FAbs, coord[0]), *ay = op(OpCode::FAbs, coord[1]), *az = op(OpCode::FAbs, coord[2]);
-      auto *z = b.CreateAnd(b.CreateFCmpOGE(az, ax), b.CreateFCmpOGE(az, ay));
-      auto *y = b.CreateAnd(b.CreateNot(z), b.CreateFCmpOGE(ay, ax));
-      auto choose = [&](Value **v) { return b.CreateSelect(z, v[2], b.CreateSelect(y, v[1], v[0])); };
-      auto *major = op(OpCode::FAbs, choose(coord));
-      auto *sign = b.CreateSelect(b.CreateFCmpOLT(choose(coord), f(0)), f(-1), f(1));
-      Value *uv[2] = {b.CreateSelect(b.CreateOr(z, y), coord[0], coord[2]), b.CreateSelect(y, coord[2], coord[1])};
-      auto *scale = b.CreateFMul(b.CreateUIToFP(b.CreateExtractValue(dimensions, 0), b.getFloatTy()), f(.5));
-      auto *denominator = max(b.CreateFMul(major, major), f(1e-30));
-      for (unsigned axis = 0; axis < 2; ++axis) {
-        auto *dm = b.CreateFMul(choose(gradient[axis]), sign);
-        Value *g[2] = {b.CreateSelect(b.CreateOr(z, y), gradient[axis][0], gradient[axis][2]),
-                       b.CreateSelect(y, gradient[axis][2], gradient[axis][1])};
-        for (unsigned c = 0; c < 2; ++c) {
-          auto *d = b.CreateFMul(
-              scale, b.CreateFDiv(b.CreateFSub(b.CreateFMul(g[c], major), b.CreateFMul(uv[c], dm)), denominator));
-          scaled[axis][c] = d;
-          length[axis] = b.CreateFAdd(length[axis], b.CreateFMul(d, d));
-        }
-      }
+      CubeFootprint(b, coord, gradient, b.CreateExtractValue(dimensions, 0), length);
     } else {
       for (unsigned axis = 0; axis < 2; ++axis)
         for (unsigned c = 0; c < axes; ++c) {
@@ -738,7 +744,7 @@ public:
     for(auto *extract:statuses){extract->replaceAllUsesWith(b.CreateZExt(resident,b.getInt32Ty()));extract->eraseFromParent();}
   }
 
-  void RewriteCubePointLevel(CallInst *call, bool mipLinear) {
+  void RewriteCubePointSample(CallInst *call, bool mipLinear) {
     auto *texture = call->getArgOperand(1), *sampler = call->getArgOperand(2);
     auto *minimum = Word(sampler, 5);
     auto *maximum = Word(sampler, 3);
@@ -751,27 +757,47 @@ public:
     auto min = [&](Value *a, Value *c) { return Call(b, OpCode::FMin, b.getFloatTy(), {a, c}); };
     auto max = [&](Value *a, Value *c) { return Call(b, OpCode::FMax, b.getFloatTy(), {a, c}); };
 
-    auto *lod = b.CreateFAdd(call->getArgOperand(10), b.CreateBitCast(bias, b.getFloatTy()));
+    auto dimensions = [&] {
+      return Call(b, OpCode::GetDimensions, b.getInt32Ty(), {texture, b.getInt32(0)});
+    };
+    Value *d[3] = {call->getArgOperand(3), call->getArgOperand(4), call->getArgOperand(5)};
+    const auto opcode = Opcode(call);
+    Value *dims = nullptr;
+    Value *lod = call->getArgOperand(10);
+    if (Implicit(opcode)) {
+      // Use the guest cube face's projected derivatives for implicit LOD.
+      // Compute them before branching to repair the point sample direction.
+      dims = dimensions();
+      Value *gradient[2][3];
+      for (unsigned axis = 0; axis < 3; ++axis) {
+        gradient[0][axis] = unary(OpCode::DerivCoarseX, d[axis]);
+        gradient[1][axis] = unary(OpCode::DerivCoarseY, d[axis]);
+      }
+      Value *length[2] = {f(0), f(0)};
+      CubeFootprint(b, d, gradient, b.CreateExtractValue(dims, 0), length);
+      auto *squared = max(max(length[0], length[1]), f(1e-30));
+      lod = b.CreateFMul(unary(OpCode::Log, squared), f(.5));
+      if (opcode == OpCode::SampleBias) lod = b.CreateFAdd(lod, call->getArgOperand(10));
+    }
+    lod = b.CreateFAdd(lod, b.CreateBitCast(bias, b.getFloatTy()));
     lod = max(min(lod, b.CreateBitCast(maximum, b.getFloatTy())), b.CreateBitCast(minimum, b.getFloatTy()));
     // The integer mip read clamps to the texture's last level. Limit the
     // arithmetic before conversion even for very large explicit LOD inputs.
     lod = min(max(lod, f(0)), f(32));
     lod = b.CreateFMul(unary(OpCode::Round_ne, b.CreateFMul(lod, f(65536))), f(1.0 / 65536));
-    auto dimensions = [&] {
-      return Call(b, OpCode::GetDimensions, b.getInt32Ty(), {texture, b.getInt32(0)});
-    };
     auto lastMip = [&](Value *dims) {
       auto *levels = b.CreateExtractValue(dims, 3);
       return b.CreateSelect(b.CreateICmpUGT(levels, b.getInt32(0)),
                             b.CreateSub(levels, b.getInt32(1)), b.getInt32(0));
     };
-    Value *dims = nullptr;
-    Value *last = nullptr;
+    Value *last = dims ? lastMip(dims) : nullptr;
     Value *mip[2]{};
     Value *weight = nullptr;
     if (mipLinear) {
-      dims = dimensions();
-      last = lastMip(dims);
+      if (!dims) {
+        dims = dimensions();
+        last = lastMip(dims);
+      }
       lod = min(lod, b.CreateUIToFP(last, b.getFloatTy()));
       mip[0] = unary(OpCode::Round_ni, lod);
       mip[1] = b.CreateFAdd(mip[0], f(1));
@@ -779,7 +805,17 @@ public:
     } else {
       mip[0] = unary(OpCode::Round_ni, b.CreateFAdd(lod, f(.5)));
     }
-    Value *d[3] = {call->getArgOperand(3), call->getArgOperand(4), call->getArgOperand(5)};
+    if (Implicit(opcode)) {
+      std::vector<Value *> operands;
+      operands.reserve(10);
+      for (unsigned i = 1; i < 10; ++i) operands.push_back(call->getArgOperand(i));
+      operands.push_back(mip[0]);
+      auto *explicitSample = Call(b, OpCode::SampleLevel, b.getFloatTy(), std::move(operands));
+      call->replaceAllUsesWith(explicitSample);
+      call->eraseFromParent();
+      call = explicitSample;
+      b.SetInsertPoint(call);
+    }
     auto *ax = unary(OpCode::FAbs, d[0]), *ay = unary(OpCode::FAbs, d[1]), *az = unary(OpCode::FAbs, d[2]);
     auto *major = max(ax, max(ay, az));
     auto *z = b.CreateFCmpOEQ(az, major);
@@ -2394,7 +2430,8 @@ uint32_t ScorpiSamplerRequirements(DxilModule &dm) {
       std::set<Value *> seen;
       requirements |= SampleOffsetAxes(call, Kind(call->getArgOperand(1), dm, seen));
     }
-    if (op == OpCode::SampleLevel && !(requirements & SCORPI_SAMPLING_CUBE_POINT_LEVEL)) {
+    if ((op == OpCode::SampleLevel || op == OpCode::Sample || op == OpCode::SampleBias) &&
+        !(requirements & SCORPI_SAMPLING_CUBE_POINT_LEVEL)) {
       std::set<Value *> seen;
       const auto kind = Kind(call->getArgOperand(1), dm, seen);
       if (kind == ResourceKind::TextureCube || kind == ResourceKind::TextureCubeArray)
@@ -2589,7 +2626,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
                (requirements(call->getArgOperand(2)) & (SCORPI_SAMPLING_REDUCTION |
                    ((sample.second == ResourceKind::TextureCube || sample.second == ResourceKind::TextureCubeArray) ? 0u : SCORPI_SAMPLING_CUSTOM_BORDER))))) return false;
           const bool ordinary = !instructionClamp(sample) && !feedbackUsed(call);
-          if (ordinary && cube && opcode == OpCode::SampleLevel &&
+          if (ordinary && cube && (opcode == OpCode::SampleLevel || opcode == OpCode::Sample || opcode == OpCode::SampleBias) &&
               (sampler & SCORPI_SAMPLING_CUBE_POINT_LEVEL) &&
               (options & SCORPI_SHADER_BINDING_POLICY) &&
               !(sampler & (SCORPI_SAMPLING_CUSTOM_BORDER | SCORPI_SAMPLING_PIXEL_COORDINATES)) &&
@@ -2688,7 +2725,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
         options & SCORPI_SHADER_TYPED_DIMENSIONS_ONLY);
     for (auto *call : textureLoads) lowering.RewriteTextureLoad(call);
     for (auto &sample : samples) lowering.RewriteSample(sample.first,sample.second);
-    for (auto &sample : pointCubeSamples) lowering.RewriteCubePointLevel(sample.first, sample.second);
+    for (auto &sample : pointCubeSamples) lowering.RewriteCubePointSample(sample.first, sample.second);
     // Form fallback footprints from the original gradients first: their LOD
     // already includes sampler bias. Repair only the retained native sample.
     for (auto *call : gradientBiasSamples) lowering.RewriteGradientBias(call);
