@@ -80,6 +80,36 @@ uint32_t SampleOffsetAxes(CallInst *call, ResourceKind kind) {
   return axes;
 }
 
+static bool IsSamplingOpcode(OpCode op) {
+  return op == OpCode::SampleLevel || op == OpCode::SampleGrad || Implicit(op) ||
+      Gather(op) || Comparison(op);
+}
+
+static bool HasFixedOffsetTexture(DxilModule &dm, CallInst *call, ResourceKind kind) {
+  if (!call->getType()->getStructElementType(0)->isFloatTy() ||
+      (kind != ResourceKind::Texture1D && kind != ResourceKind::Texture2D &&
+       kind != ResourceKind::Texture2DArray && kind != ResourceKind::Texture3D))
+    return false;
+  auto *handle = dyn_cast<CallInst>(call->getArgOperand(1));
+  if (Opcode(handle) == OpCode::AnnotateHandle)
+    handle = dyn_cast<CallInst>(handle->getArgOperand(1));
+  const auto opcode = Opcode(handle);
+  if (opcode == OpCode::CreateHandle) {
+    const auto *index = dyn_cast<ConstantInt>(handle->getArgOperand(3));
+    const auto cls = cast<ConstantInt>(handle->getArgOperand(1))->getZExtValue();
+    const auto id = cast<ConstantInt>(handle->getArgOperand(2))->getZExtValue();
+    if (!index || cls != unsigned(ResourceClass::SRV) || id >= dm.GetSRVs().size()) return false;
+    const auto &r = dm.GetSRV(id);
+    const auto slot = index->getZExtValue();
+    return slot >= r.GetLowerBound() && slot - r.GetLowerBound() < r.GetRangeSize();
+  }
+  if (opcode != OpCode::CreateHandleFromBinding) return false;
+  const auto *index = dyn_cast<ConstantInt>(handle->getArgOperand(2));
+  const auto binding = resource_helper::loadBindingFromConstant(*cast<Constant>(handle->getArgOperand(1)));
+  return index && binding.resourceClass == unsigned(ResourceClass::SRV) &&
+      index->getZExtValue() >= binding.rangeLowerBound && index->getZExtValue() <= binding.rangeUpperBound;
+}
+
 // This GPU's native minimum-LOD operand is quantized to sixteenths. Exact
 // native clamps stay native; only instructions requesting finer precision
 // need a fallback. Dynamic clamps make this decision at the access itself.
@@ -1201,7 +1231,13 @@ public:
     auto *resourceMinimum = Word(texture, 4);
     const bool preciseClamp = NeedsClampPrecision(call);
     const uint32_t specialization = specializeSamplers ? samplerRequirements : UINT32_MAX;
-    const bool offsetAddressing = (SampleOffsetAxes(call, kind) & specialization) != 0;
+    bool offsetAddressing = (SampleOffsetAxes(call, kind) & specialization) != 0;
+    if (offsetAddressing && bindingPolicy && HasFixedOffsetTexture(dm, call, kind)) {
+      policySeen.clear();
+      const auto textureRequirements = SamplingRequirements(dm, texture, policy, policyCount, policySeen);
+      if (textureRequirements != UINT32_MAX && (textureRequirements & SCORPI_SAMPLING_NATIVE_POW2_OFFSETS))
+        offsetAddressing = false;
+    }
     const bool nativeColor = !comparisonLevelZero && !offsetAddressing && !customBorder && !preciseClamp && !minmaxFiltering && isa<ConstantInt>(resourceMinimum) && cast<ConstantInt>(resourceMinimum)->isZero();
     auto *borderMapping = Word(texture, 5);
     Value *customColor[4] = {};
@@ -2458,17 +2494,38 @@ bool ScorpiRawHandleUsesAlignedLoad(DxilModule &dm, CallInst *handle) {
   return false;
 }
 
-uint32_t ScorpiSamplerRequirements(DxilModule &dm) {
+bool ScorpiTextureHandleUsesOffsets(DxilModule &dm, CallInst *handle) {
+  const auto usesOffsets = [&](User *user, Value *texture) {
+    auto *sample = dyn_cast<CallInst>(user);
+    if (!IsSamplingOpcode(Opcode(sample)) || sample->getArgOperand(1) != texture) return false;
+    std::set<Value *> seen;
+    const auto kind = Kind(texture, dm, seen);
+    return SampleOffsetAxes(sample, kind) && HasFixedOffsetTexture(dm, sample, kind);
+  };
+  for (auto *user : handle->users()) {
+    if (usesOffsets(user, handle)) return true;
+    if (Opcode(user) != OpCode::AnnotateHandle) continue;
+    for (auto *sample : user->users())
+      if (usesOffsets(sample, user)) return true;
+  }
+  return false;
+}
+
+uint32_t ScorpiSamplerRequirements(DxilModule &dm, bool reflectOffsetTextures) {
   uint32_t requirements = 0;
   for (auto &function : *dm.GetModule()) for (auto &block : function) for (auto &instruction : block) {
     auto *call = dyn_cast<CallInst>(&instruction);
     const auto op = Opcode(call);
     if (op == OpCode::SampleCmpLevelZero)
       requirements |= SCORPI_SAMPLING_COMPARISON_ZERO_LOD | SCORPI_SAMPLING_COMPARISON_LEVEL_SOFTWARE;
-    if ((op == OpCode::SampleLevel || op == OpCode::SampleGrad || Implicit(op) || Gather(op) || Comparison(op)) &&
-        (requirements & SCORPI_SAMPLING_OFFSET_ADDRESSING) != SCORPI_SAMPLING_OFFSET_ADDRESSING) {
+    if (IsSamplingOpcode(op) &&
+        (reflectOffsetTextures || (requirements & SCORPI_SAMPLING_OFFSET_ADDRESSING) != SCORPI_SAMPLING_OFFSET_ADDRESSING)) {
       std::set<Value *> seen;
-      requirements |= SampleOffsetAxes(call, Kind(call->getArgOperand(1), dm, seen));
+      const auto kind = Kind(call->getArgOperand(1), dm, seen);
+      const auto axes = SampleOffsetAxes(call, kind);
+      requirements |= axes;
+      if (reflectOffsetTextures && axes && !HasFixedOffsetTexture(dm, call, kind))
+        requirements |= SCORPI_REFLECTION_UNKNOWN_OFFSET_TEXTURE;
     }
     if ((op == OpCode::SampleLevel || op == OpCode::Sample || op == OpCode::SampleBias) &&
         !(requirements & SCORPI_SAMPLING_CUBE_POINT_LEVEL)) {
@@ -2477,7 +2534,7 @@ uint32_t ScorpiSamplerRequirements(DxilModule &dm) {
       if (kind == ResourceKind::TextureCube || kind == ResourceKind::TextureCubeArray)
         requirements |= SCORPI_SAMPLING_CUBE_POINT_LEVEL | SCORPI_SAMPLING_CUBE_MIP_LINEAR;
     }
-    if (requirements == SCORPI_SAMPLER_SPECIALIZATION_REQUIREMENTS) return requirements;
+    if (!reflectOffsetTextures && requirements == SCORPI_SAMPLER_SPECIALIZATION_REQUIREMENTS) return requirements;
   }
   return requirements;
 }
@@ -2658,8 +2715,12 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
           if (Opcode(call) == OpCode::SampleCmpLevelZero && specializeSamplers &&
               (sampler & SCORPI_SAMPLING_COMPARISON_ZERO_LOD))
             return false;
-          if (SampleOffsetAxes(call, sample.second) & sampler)
-            return false;
+          if (SampleOffsetAxes(call, sample.second) & sampler) {
+            const auto texture = requirements(call->getArgOperand(1));
+            if (!(options & SCORPI_SHADER_BINDING_POLICY) || !HasFixedOffsetTexture(dm, call, sample.second) ||
+                !(texture & SCORPI_SAMPLING_NATIVE_POW2_OFFSETS) || texture == UINT32_MAX)
+              return false;
+          }
           const auto opcode = Opcode(call);
           const bool cube = sample.second == ResourceKind::TextureCube || sample.second == ResourceKind::TextureCubeArray;
           const bool cubeComparison = cube && Comparison(opcode);

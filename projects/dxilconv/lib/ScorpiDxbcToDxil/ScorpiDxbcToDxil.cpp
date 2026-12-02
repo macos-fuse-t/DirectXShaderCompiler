@@ -2318,10 +2318,10 @@ static uint32_t SampleOnly(const ScorpiDescriptorAccess &r) { return r.sample_on
 static void SetSampleOnly(ScorpiSamplingBindingPolicy &, bool) {}
 static uint32_t SampleOnly(const ScorpiSamplingBindingPolicy &) { return 0; }
 
-static void SetRawAlignmentPolicy(ScorpiSamplingBinding &, bool) {}
-static void SetRawAlignmentPolicy(ScorpiDescriptorAccess &, bool) {}
-static void SetRawAlignmentPolicy(ScorpiSamplingBindingPolicy &binding, bool aligned) {
-  if (aligned) binding.requirements |= SCORPI_SAMPLING_RAW_ALIGNED_16;
+static void SetBindingRequirements(ScorpiSamplingBinding &, uint32_t) {}
+static void SetBindingRequirements(ScorpiDescriptorAccess &, uint32_t) {}
+static void SetBindingRequirements(ScorpiSamplingBindingPolicy &binding, uint32_t requirements) {
+  binding.requirements |= requirements;
 }
 
 
@@ -2344,7 +2344,7 @@ static int InspectBindings(const void *code, size_t size,
     if (!parsed) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
     auto *dm = hlsl::DxilModule::TryGetDxilModule(parsed.get().get());
     if (!dm) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
-    if (sampler_requirements) *sampler_requirements = ScorpiSamplerRequirements(*dm);
+    if (sampler_requirements) *sampler_requirements = ScorpiSamplerRequirements(*dm, reflect_binding_policies);
     std::vector<Binding> ranges;
     const auto appendRange = [&](uint32_t resourceClass, uint32_t space,
                                  uint32_t first, uint32_t count) {
@@ -2365,7 +2365,7 @@ static int InspectBindings(const void *code, size_t size,
     };
     if (!access_only) declarations();
     bool unknown_handle = false;
-    std::set<std::array<uint32_t, 3>> aligned_raw_slots;
+    std::map<std::array<uint32_t, 3>, uint32_t> fixed_requirements;
     // SamplingRequirements queries whole declarations for dynamic handles,
     // but single registers for constant handles. Expose both observations so
     // the renderer can identify equivalent policies without keying on every
@@ -2456,8 +2456,12 @@ static int InspectBindings(const void *code, size_t size,
         if (constant && constant->getZExtValue() >= first && constant->getZExtValue() < end) {
           const auto slot = uint32_t(constant->getZExtValue());
           appendRange(cls, space, slot, 1);
-          if (reflect_binding_policies && cls <= 1 && ScorpiRawHandleUsesAlignedLoad(*dm, call))
-            aligned_raw_slots.insert({cls, space, slot});
+          if (reflect_binding_policies && cls <= 1) {
+            if (ScorpiRawHandleUsesAlignedLoad(*dm, call))
+              fixed_requirements[{cls, space, slot}] |= SCORPI_SAMPLING_RAW_ALIGNED_16;
+            if (cls == 0 && ScorpiTextureHandleUsesOffsets(*dm, call))
+              fixed_requirements[{cls, space, slot}] |= SCORPI_SAMPLING_NATIVE_POW2_OFFSETS;
+          }
         } else if (access_only && end > first)
           appendRange(cls, space, uint32_t(first),
               uint32_t(std::min<uint64_t>(end - first, UINT32_MAX)));
@@ -2476,10 +2480,12 @@ static int InspectBindings(const void *code, size_t size,
     *count = ranges.size();
     if (bindings) {
       if (capacity < ranges.size()) return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
-      if (!aligned_raw_slots.empty())
-        for (auto &range : ranges)
-          SetRawAlignmentPolicy(range, range.count == 1 &&
-              aligned_raw_slots.count({range.resource_class, range.space, range.base_register}));
+      if (!fixed_requirements.empty())
+        for (auto &range : ranges) {
+          if (range.count != 1) continue;
+          const auto found = fixed_requirements.find({range.resource_class, range.space, range.base_register});
+          if (found != fixed_requirements.end()) SetBindingRequirements(range, found->second);
+        }
       std::copy(ranges.begin(), ranges.end(), bindings);
     }
     return SCORPI_DXBC_TO_DXIL_OK;
