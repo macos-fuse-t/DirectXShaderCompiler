@@ -1,10 +1,11 @@
 #pragma once
 #include "ScorpiDxbcToDxil.h"
-namespace llvm { class Value; }
+namespace llvm { class CallInst; class Value; }
 namespace hlsl { class DxilModule; }
 bool ScorpiInlineDxbcSubroutines(hlsl::DxilModule &module);
 bool ScorpiWidenMinimumPrecisionIO(hlsl::DxilModule &module);
 uint32_t ScorpiSamplerRequirements(hlsl::DxilModule &module);
+bool ScorpiRawHandleUsesAlignedLoad(hlsl::DxilModule &module, llvm::CallInst *handle);
 bool ScorpiHasTypedUavStores(hlsl::DxilModule &module);
 bool ScorpiLowerTypedBuffers(hlsl::DxilModule &module,
     const ScorpiTypedBufferBinding *bindings, size_t binding_count,

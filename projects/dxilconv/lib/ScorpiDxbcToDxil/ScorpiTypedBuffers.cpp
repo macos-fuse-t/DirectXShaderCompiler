@@ -13,6 +13,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/Analysis/CallGraph.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/IPO.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -1830,6 +1831,25 @@ static unsigned RawLoadComponentMask(CallInst *call) {
   return mask;
 }
 
+// Fixed table slots have an exact descriptor observation in the pipeline key.
+// A vector wholly inside a 16-byte block cannot straddle an aligned view end.
+static bool RawLoadFitsAlignedBlock(DxilModule &dm, CallInst *call, unsigned mask) {
+  if (!mask) return false;
+  const unsigned laneBytes =
+      call->getType()->getStructElementType(0)->getPrimitiveSizeInBits() / 8;
+  if (!laneBytes || laneBytes * 4 > 16) return false;
+  auto *handle = dyn_cast<CallInst>(call->getArgOperand(1));
+  if (Opcode(handle) == OpCode::AnnotateHandle)
+    handle = dyn_cast<CallInst>(handle->getArgOperand(1));
+  const auto opcode = Opcode(handle);
+  if (opcode != OpCode::CreateHandle && opcode != OpCode::CreateHandleFromBinding)
+    return false;
+  if (!isa<ConstantInt>(handle->getArgOperand(opcode == OpCode::CreateHandle ? 3 : 2)))
+    return false;
+  return MaskedValueIsZero(call->getArgOperand(2), APInt(32, 15),
+      dm.GetModule()->getDataLayout());
+}
+
 static void BoundRawLoadComponents(DxilModule &dm, CallInst *call) {
   const unsigned mask = RawLoadComponentMask(call);
   if (!mask) return;
@@ -2418,6 +2438,26 @@ bool QuantizeUnorm24Depth(DxilModule &dm, bool defer) {
 
 bool ScorpiWidenMinimumPrecisionIO(DxilModule &dm) { return WidenMinimumPrecisionIO(dm); }
 
+bool ScorpiRawHandleUsesAlignedLoad(DxilModule &dm, CallInst *handle) {
+  const auto usesAlignedRawLoad = [&](User *user, Value *boundHandle) {
+    auto *load = dyn_cast<CallInst>(user);
+    const auto op = Opcode(load);
+    if ((op != OpCode::BufferLoad && op != OpCode::RawBufferLoad) ||
+        load->getArgOperand(1) != boundHandle ||
+        !RawLoadFitsAlignedBlock(dm, load, RawLoadComponentMask(load)))
+      return false;
+    std::set<Value *> seen;
+    return Kind(boundHandle, dm, seen) == ResourceKind::RawBuffer;
+  };
+  for (auto *user : handle->users()) {
+    if (usesAlignedRawLoad(user, handle)) return true;
+    if (Opcode(user) != OpCode::AnnotateHandle) continue;
+    for (auto *load : user->users())
+      if (usesAlignedRawLoad(load, user)) return true;
+  }
+  return false;
+}
+
 uint32_t ScorpiSamplerRequirements(DxilModule &dm) {
   uint32_t requirements = 0;
   for (auto &function : *dm.GetModule()) for (auto &block : function) for (auto &instruction : block) {
@@ -2508,8 +2548,14 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
       std::set<Value *> seen;
       if (Kind(call->getArgOperand(1), dm, seen) == ResourceKind::RawBuffer) {
         seen.clear();
-        if (RawHandleHasBounds(dm, call->getArgOperand(1), bindings, count, seen))
-          rawLoads.push_back(call);
+        if (RawHandleHasBounds(dm, call->getArgOperand(1), bindings, count, seen)) {
+          seen.clear();
+          const bool alignedView = (options & SCORPI_SHADER_BINDING_POLICY) &&
+              RawLoadFitsAlignedBlock(dm, call, RawLoadComponentMask(call)) &&
+              (SamplingRequirements(dm, call->getArgOperand(1), policy, policyCount, seen) &
+               SCORPI_SAMPLING_RAW_ALIGNED_16);
+          if (!alignedView) rawLoads.push_back(call);
+        }
       }
     }
     if (op == OpCode::CalculateLOD && dm.GetShaderModel()->IsCS()) {

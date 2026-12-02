@@ -455,6 +455,15 @@ SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiInspectSamplingBindingsWithRequirements(const void *code, size_t size,
     const void *metadata, size_t metadata_size, ScorpiSamplingBinding *bindings,
     size_t *count, uint32_t *sampler_requirements);
+// Adds the policies that can be specialized for each reflected binding.
+// The count and ordering match ScorpiInspectSamplingBindings.
+typedef struct ScorpiSamplingBindingPolicy {
+  uint32_t resource_class, space, base_register, count, requirements;
+} ScorpiSamplingBindingPolicy;
+SCORPI_DXBC_TO_DXIL_EXPORT int
+ScorpiInspectSamplingBindingPolicies(const void *code, size_t size,
+    const void *metadata, size_t metadata_size, ScorpiSamplingBindingPolicy *bindings,
+    size_t *count, uint32_t *sampler_requirements);
 SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiInspectDescriptorAccess(const void *code, size_t size,
     const void *metadata, size_t metadata_size,
@@ -561,6 +570,7 @@ ScorpiLowerTextureLayouts(const void *code, size_t size, int split_msaa8,
 #define SCORPI_SAMPLING_COMPARISON_LEVEL_SOFTWARE 32768u
 #define SCORPI_SAMPLING_CUBE_POINT_LEVEL 65536u
 #define SCORPI_SAMPLING_CUBE_MIP_LINEAR 131072u
+#define SCORPI_SAMPLING_RAW_ALIGNED_16 262144u
 #define SCORPI_SAMPLER_SPECIALIZATION_REQUIREMENTS \
   (SCORPI_SAMPLING_OFFSET_ADDRESSING | SCORPI_SAMPLING_COMPARISON_ZERO_LOD | \
    SCORPI_SAMPLING_COMPARISON_LEVEL_SOFTWARE | SCORPI_SAMPLING_CUBE_POINT_LEVEL | \
