@@ -4713,7 +4713,6 @@ void DxbcConverter::ConvertInstructions(
     }
 
     case D3D10_SB_OPCODE_RESINFO: {
-      OP::OpCode OpCode = OP::OpCode::GetDimensions;
       const unsigned uOpOutput = 0;
       const unsigned uOpMipLevel = uOpOutput + 1;
       const unsigned uOpRes = uOpMipLevel + 1;
@@ -4728,16 +4727,7 @@ void DxbcConverter::ConvertInstructions(
       LoadOperand(InRes, Inst, uOpRes, CMask::MakeXMask(),
                   CompType::getInvalid());
 
-      // Create GetDimensions call.
-      Value *Args[3];
-      Args[0] = m_pOP->GetU32Const((unsigned)OpCode); // OpCode
-      Args[1] = InRes[0];                             // Resource handle
-      Args[2] = InMipLevel[0];                        // MipLevel
-
-      Function *F = m_pOP->GetOpFunc(OpCode, Type::getVoidTy(m_Ctx));
-      Value *pOpRet = m_pBuilder->CreateCall(F, Args);
-
-      StoreGetDimensionsOutput(Inst, pOpRet);
+      StoreGetDimensionsOutput(Inst, InRes[0], InMipLevel[0]);
       break;
     }
 
@@ -6901,7 +6891,7 @@ void DxbcConverter::StoreResRetOutputAndStatus(
 }
 
 void DxbcConverter::StoreGetDimensionsOutput(
-    D3D10ShaderBinary::CInstruction &Inst, Value *pGetDimRet) {
+    D3D10ShaderBinary::CInstruction &Inst, Value *pResource, Value *pMipLevel) {
   const unsigned uOpOutput = 0;
   const unsigned uOpRes = DXBC::GetResourceSlot(Inst.OpCode());
 
@@ -6917,6 +6907,16 @@ void DxbcConverter::StoreGetDimensionsOutput(
     unsigned RangeID = Inst.m_Operands[uOpRes].m_Index[0].m_RegIndex;
     R = &m_pPR->GetUAV(m_UAVRangeMap[RangeID]);
   }
+
+  const bool Multisampled = R->GetKind() == DXIL::ResourceKind::Texture2DMS ||
+                            R->GetKind() == DXIL::ResourceKind::Texture2DMSArray;
+  const auto OpCode = OP::OpCode::GetDimensions;
+  Value *Zero = m_pOP->GetU32Const(0);
+  Value *pGetDimRet = m_pBuilder->CreateCall(
+      m_pOP->GetOpFunc(OpCode, Type::getVoidTy(m_Ctx)),
+      {m_pOP->GetU32Const((unsigned)OpCode), pResource,
+       Multisampled ? Zero : pMipLevel});
+  Value *ValidMip = Multisampled ? m_pBuilder->CreateICmpEQ(pMipLevel, Zero) : nullptr;
 
   // Value type.
   CompType ValueType = CompType::getI32();
@@ -6945,6 +6945,14 @@ void DxbcConverter::StoreGetDimensionsOutput(
     BYTE Comp = Inst.m_Operands[uOpRes].m_Swizzle[c];
 
     Value *pCompVal = m_pBuilder->CreateExtractValue(pGetDimRet, Comp);
+    if (Multisampled) {
+      // GetDimensions returns the sample count in w for multisample views.
+      // DXBC resinfo needs the single mip level of a bound view there.
+      pCompVal = Comp == 3
+                     ? m_pBuilder->CreateZExt(m_pBuilder->CreateICmpNE(pCompVal, Zero),
+                                             Type::getInt32Ty(m_Ctx))
+                     : m_pBuilder->CreateSelect(ValidMip, pCompVal, Zero);
+    }
     if (ValueType.IsFloatTy()) {
       pCompVal = m_pBuilder->CreateCast(Instruction::CastOps::UIToFP, pCompVal,
                                         Type::getFloatTy(m_Ctx));

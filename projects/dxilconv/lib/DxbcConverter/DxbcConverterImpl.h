@@ -670,7 +670,7 @@ protected:
   void StoreResRetOutputAndStatus(D3D10ShaderBinary::CInstruction &Inst,
                                   Value *pResRet, CompType DstType);
   void StoreGetDimensionsOutput(D3D10ShaderBinary::CInstruction &Inst,
-                                Value *pGetDimRet);
+                                Value *pResource, Value *pMipLevel);
   void StoreSamplePosOutput(D3D10ShaderBinary::CInstruction &Inst,
                             Value *pSamplePosVal);
   void StoreBroadcastOutput(D3D10ShaderBinary::CInstruction &Inst,
