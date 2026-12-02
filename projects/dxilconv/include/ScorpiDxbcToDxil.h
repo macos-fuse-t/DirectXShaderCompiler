@@ -573,6 +573,8 @@ ScorpiLowerTextureLayouts(const void *code, size_t size, int split_msaa8,
 #define SCORPI_SAMPLING_RAW_ALIGNED_16 262144u
 // Exact SRV binding with a native power-of-two texture view.
 #define SCORPI_SAMPLING_NATIVE_POW2_OFFSETS 524288u
+// Fixed multisample shader declarations backed by ordinary 2D texture views.
+#define SCORPI_SAMPLING_SINGLE_SAMPLE_TEXTURE 1048576u
 // Reflection marker for an offset sample without a fixed, recognized SRV.
 #define SCORPI_REFLECTION_UNKNOWN_OFFSET_TEXTURE 0x80000000u
 #define SCORPI_SAMPLER_SPECIALIZATION_REQUIREMENTS \

@@ -2177,6 +2177,150 @@ extern "C" int ScorpiUnrollMeshOutputLoops(
 
 namespace {
 using TextureKind = hlsl::DXIL::ResourceKind;
+
+uint32_t SingleSampleTextureRequirement(const hlsl::DxilResource &resource) {
+  if (resource.GetRangeSize() != 1 || resource.GetSampleCount() > 1) return 0;
+  switch (resource.GetKind()) {
+  case TextureKind::Texture2DMS:
+  case TextureKind::Texture2DMSArray:
+    return SCORPI_SAMPLING_SINGLE_SAMPLE_TEXTURE;
+  default: return 0;
+  }
+}
+
+hlsl::DxilResource *GetFixedSrv(hlsl::DxilModule &dm, llvm::CallInst &handle) {
+  using namespace llvm;
+  using namespace hlsl;
+  if (handle.getNumArgOperands() < 4) return nullptr;
+  const auto *op = dyn_cast<ConstantInt>(handle.getArgOperand(0));
+  if (!op) return nullptr;
+  if (op->equalsInt(unsigned(DXIL::OpCode::CreateHandle))) {
+    const auto *cls = dyn_cast<ConstantInt>(handle.getArgOperand(1));
+    const auto *id = dyn_cast<ConstantInt>(handle.getArgOperand(2));
+    if (!cls || !id || !cls->equalsInt(unsigned(DXIL::ResourceClass::SRV))) return nullptr;
+    for (const auto &resource : dm.GetSRVs())
+      if (id->equalsInt(resource->GetID())) return resource.get();
+  } else if (op->equalsInt(unsigned(DXIL::OpCode::CreateHandleFromBinding))) {
+    const auto *binding = dyn_cast<Constant>(handle.getArgOperand(1));
+    if (!binding) return nullptr;
+    const auto props = resource_helper::loadBindingFromConstant(*binding);
+    if (props.resourceClass != unsigned(DXIL::ResourceClass::SRV) ||
+        props.rangeLowerBound != props.rangeUpperBound) return nullptr;
+    for (const auto &resource : dm.GetSRVs())
+      if (resource->GetSpaceID() == props.spaceID && resource->GetLowerBound() == props.rangeLowerBound)
+        return resource.get();
+  }
+  return nullptr;
+}
+
+bool CollectSingleSampleUses(llvm::Value *handle, llvm::SmallPtrSetImpl<llvm::CallInst *> &operations) {
+  using namespace llvm;
+  using hlsl::DXIL::OpCode;
+  for (auto *user : handle->users()) {
+    auto *call = dyn_cast<CallInst>(user);
+    if (!call || !call->getCalledFunction() || !call->getCalledFunction()->getName().startswith("dx.op.") ||
+        call->getNumArgOperands() < 2 || call->getArgOperand(1) != handle) return false;
+    const auto *opcode = dyn_cast<ConstantInt>(call->getArgOperand(0));
+    if (!opcode) return false;
+    switch (static_cast<OpCode>(opcode->getZExtValue())) {
+    case OpCode::AnnotateHandle:
+      if (!isa<Constant>(call->getArgOperand(2)) || !CollectSingleSampleUses(call, operations)) return false;
+      break;
+    case OpCode::GetDimensions:
+      for (auto *result : call->users()) {
+        const auto *extract = dyn_cast<ExtractValueInst>(result);
+        if (!extract || extract->getNumIndices() != 1) return false;
+      }
+      break;
+    case OpCode::TextureLoad:
+    case OpCode::Texture2DMSGetSamplePosition:
+      break;
+    default:
+      return false;
+    }
+    operations.insert(call);
+  }
+  return true;
+}
+
+bool LowerSingleSampleTextureViews(hlsl::DxilModule &dm, const ScorpiSamplingRequirement *policy,
+                                   size_t policy_count) {
+  using namespace llvm;
+  using namespace hlsl;
+  using DXIL::OpCode;
+  if (!policy_count) return false;
+  struct Binding {
+    bool supported = true;
+    SmallPtrSet<CallInst *, 8> operations;
+  };
+  std::map<DxilResource *, Binding> selected;
+  for (const auto &resource : dm.GetSRVs()) {
+    const auto requirement = SingleSampleTextureRequirement(*resource);
+    if (!requirement) continue;
+    const auto reg = resource->GetLowerBound();
+    for (size_t i = 0; i < policy_count; ++i) {
+      const auto &entry = policy[i];
+      if (entry.resource_class == 0 && entry.space == resource->GetSpaceID() &&
+          (entry.requirements & requirement) && reg >= entry.base_register && reg - entry.base_register < entry.count) {
+        selected.try_emplace(resource.get());
+        break;
+      }
+    }
+  }
+  if (selected.empty()) return false;
+  for (auto &function : *dm.GetModule()) for (auto &block : function)
+    for (auto &instruction : block) {
+      auto *call = dyn_cast<CallInst>(&instruction);
+      if (!call || !call->getCalledFunction() || !call->getCalledFunction()->getName().startswith("dx.op.createHandle")) continue;
+      const auto binding = selected.find(GetFixedSrv(dm, *call));
+      if (binding != selected.end() && binding->second.supported)
+        binding->second.supported = CollectSingleSampleUses(call, binding->second.operations);
+    }
+  bool changed = false;
+  for (auto &[resource, binding] : selected) {
+    if (!binding.supported || binding.operations.empty()) continue;
+    const auto kind = resource->GetKind() == TextureKind::Texture2DMS ? TextureKind::Texture2D : TextureKind::Texture2DArray;
+    for (auto *call : binding.operations) {
+      IRBuilder<> b(call);
+      const auto op = static_cast<OpCode>(cast<ConstantInt>(call->getArgOperand(0))->getZExtValue());
+      switch (op) {
+      case OpCode::AnnotateHandle: {
+        auto properties = resource_helper::loadPropsFromConstant(*cast<Constant>(call->getArgOperand(2)));
+        properties.setResourceKind(kind);
+        properties.Typed.SampleCount = 0;
+        call->setArgOperand(2, resource_helper::getAsConstant(
+            properties, dm.GetOP()->GetResourcePropertiesType(), *dm.GetShaderModel()));
+        break;
+      }
+      case OpCode::TextureLoad:
+        // ld2dms on single-sample storage reads mip zero and ignores the sample operand.
+        call->setArgOperand(2, b.getInt32(0));
+        break;
+      case OpCode::GetDimensions: {
+        call->setArgOperand(2, b.getInt32(0));
+        for (auto user = call->user_begin(); user != call->user_end();) {
+          auto *extract = cast<ExtractValueInst>(*user++);
+          if (*extract->idx_begin() != 3) continue;
+          extract->replaceAllUsesWith(b.getInt32(1));
+          extract->eraseFromParent();
+        }
+        break;
+      }
+      case OpCode::Texture2DMSGetSamplePosition:
+        call->replaceAllUsesWith(Constant::getNullValue(call->getType()));
+        call->eraseFromParent();
+        break;
+      default:
+        llvm_unreachable("unexpected multisample texture operation");
+      }
+    }
+    resource->SetKind(kind);
+    resource->SetSampleCount(0);
+    changed = true;
+  }
+  return changed;
+}
+
 TextureKind OriginalTextureKind(llvm::Value *value, hlsl::DxilModule &dm,
                                 unsigned depth = 0) {
   if (!value || depth > 12) return TextureKind::Invalid;
@@ -2461,6 +2605,12 @@ static int InspectBindings(const void *code, size_t size,
               fixed_requirements[{cls, space, slot}] |= SCORPI_SAMPLING_RAW_ALIGNED_16;
             if (cls == 0 && ScorpiTextureHandleUsesOffsets(*dm, call))
               fixed_requirements[{cls, space, slot}] |= SCORPI_SAMPLING_NATIVE_POW2_OFFSETS;
+            if (cls == 0) {
+              if (const auto *srv = GetFixedSrv(*dm, *call)) {
+                const auto layout = SingleSampleTextureRequirement(*srv);
+                if (layout) fixed_requirements[{cls, space, slot}] |= layout;
+              }
+            }
           }
         } else if (access_only && end > first)
           appendRange(cls, space, uint32_t(first),
@@ -2798,6 +2948,7 @@ extern "C" int ScorpiLowerTextureLayouts(const void *code, size_t size, int spli
       std::string message;
       if (!scorpi::PrepareMsaa8TextureLoads(*dm,message,changed,policy,policy_count)) throw std::runtime_error(message);
     }
+    changed |= LowerSingleSampleTextureViews(*dm, policy, policy_count);
     for (const auto &resource : dm->GetSRVs()) changed |= promoted(resource->GetKind()) != resource->GetKind();
     for (const auto &resource : dm->GetUAVs()) changed |= promoted(resource->GetKind()) != resource->GetKind();
     if (!changed) return SCORPI_DXBC_TO_DXIL_OK;
