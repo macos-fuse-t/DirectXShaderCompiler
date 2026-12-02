@@ -559,9 +559,10 @@ ScorpiLowerTextureLayouts(const void *code, size_t size, int split_msaa8,
 // Compare-at-level-zero needs special handling when bias or MinLOD changes LOD 0.
 #define SCORPI_SAMPLING_COMPARISON_ZERO_LOD 16384u
 #define SCORPI_SAMPLING_COMPARISON_LEVEL_SOFTWARE 32768u
+#define SCORPI_SAMPLING_CUBE_POINT_LEVEL 65536u
 #define SCORPI_SAMPLER_SPECIALIZATION_REQUIREMENTS \
   (SCORPI_SAMPLING_OFFSET_ADDRESSING | SCORPI_SAMPLING_COMPARISON_ZERO_LOD | \
-   SCORPI_SAMPLING_COMPARISON_LEVEL_SOFTWARE)
+   SCORPI_SAMPLING_COMPARISON_LEVEL_SOFTWARE | SCORPI_SAMPLING_CUBE_POINT_LEVEL)
 // Texture metadata word 5 holds four 3-bit channel selectors and the normalized border range.
 #define SCORPI_TEXTURE_BORDER_UNORM (1u << 12)
 #define SCORPI_TEXTURE_BORDER_SNORM (1u << 13)

@@ -738,6 +738,79 @@ public:
     for(auto *extract:statuses){extract->replaceAllUsesWith(b.CreateZExt(resident,b.getInt32Ty()));extract->eraseFromParent();}
   }
 
+  void RewriteCubePointLevel(CallInst *call) {
+    auto *texture = call->getArgOperand(1), *sampler = call->getArgOperand(2);
+    auto *minimum = Word(sampler, 5);
+    auto *maximum = Word(sampler, 3);
+    auto *bias = Word(sampler, 4);
+    auto *fn = call->getParent()->getParent();
+    auto *point = PointSampler(fn);
+    IRBuilder<> b(call);
+    auto f = [&](double n) { return ConstantFP::get(b.getFloatTy(), n); };
+    auto unary = [&](OpCode op, Value *v) { return Call(b, op, b.getFloatTy(), {v}); };
+    auto min = [&](Value *a, Value *c) { return Call(b, OpCode::FMin, b.getFloatTy(), {a, c}); };
+    auto max = [&](Value *a, Value *c) { return Call(b, OpCode::FMax, b.getFloatTy(), {a, c}); };
+
+    auto *lod = b.CreateFAdd(call->getArgOperand(10), b.CreateBitCast(bias, b.getFloatTy()));
+    lod = max(min(lod, b.CreateBitCast(maximum, b.getFloatTy())), b.CreateBitCast(minimum, b.getFloatTy()));
+    // The integer mip read clamps to the texture's last level. Limit the
+    // arithmetic before conversion even for very large explicit LOD inputs.
+    lod = min(max(lod, f(0)), f(32));
+    lod = b.CreateFMul(unary(OpCode::Round_ne, b.CreateFMul(lod, f(65536))), f(1.0 / 65536));
+    auto *mip = unary(OpCode::Round_ni, b.CreateFAdd(lod, f(.5)));
+    Value *d[3] = {call->getArgOperand(3), call->getArgOperand(4), call->getArgOperand(5)};
+    auto *ax = unary(OpCode::FAbs, d[0]), *ay = unary(OpCode::FAbs, d[1]), *az = unary(OpCode::FAbs, d[2]);
+    auto *major = max(ax, max(ay, az));
+    auto *z = b.CreateFCmpOEQ(az, major);
+    auto *y = b.CreateFCmpOEQ(ay, major);
+    auto *x = b.CreateFCmpOEQ(ax, major);
+    auto *tie = b.CreateOr(b.CreateAnd(x, b.CreateOr(y, z)), b.CreateAnd(y, z));
+    auto *finite = b.CreateAnd(b.CreateFCmpOGT(major, f(0)),
+                              b.CreateFCmpOLT(major, ConstantFP::getInfinity(b.getFloatTy())));
+
+    auto *initial = call->getParent();
+    auto *joined = initial->splitBasicBlock(call, "scorpi.cube.point.sample");
+    auto *center = BasicBlock::Create(call->getContext(), "scorpi.cube.point.center", fn, joined);
+    initial->getTerminator()->eraseFromParent();
+    b.SetInsertPoint(initial);
+    b.CreateCondBr(b.CreateAnd(tie, finite), center, joined);
+    b.SetInsertPoint(center);
+    auto *dims = Call(b, OpCode::GetDimensions, b.getInt32Ty(), {texture, b.getInt32(0)});
+    auto *levels = b.CreateExtractValue(dims, 3);
+    auto *last = b.CreateSelect(b.CreateICmpUGT(levels, b.getInt32(0)),
+                                b.CreateSub(levels, b.getInt32(1)), b.getInt32(0));
+    auto *requested = b.CreateFPToUI(mip, b.getInt32Ty());
+    auto *shift = b.CreateSelect(b.CreateICmpULT(last, requested), last, requested);
+    shift = b.CreateSelect(b.CreateICmpULT(shift, b.getInt32(32)), shift, b.getInt32(31));
+    auto *n = max(b.CreateUIToFP(b.CreateLShr(b.CreateExtractValue(dims, 0), shift), b.getFloatTy()), f(1));
+
+    // A tie selects Z or Y in D3D. Reconstruct the exact center on that
+    // face so hardware coordinate rounding cannot cross either seam.
+    auto *face = b.CreateSelect(z, d[2], d[1]);
+    auto *sign = b.CreateSelect(b.CreateFCmpOLT(face, f(0)), f(-1), f(1));
+    auto *s = b.CreateSelect(z, b.CreateFMul(sign, d[0]), d[0]);
+    auto *t = b.CreateSelect(z, b.CreateFNeg(d[1]), b.CreateFMul(sign, d[2]));
+    auto coordinate = [&](Value *v) {
+      auto *scaled = b.CreateFMul(b.CreateFAdd(b.CreateFDiv(v, major), f(1)), b.CreateFMul(n, f(.5)));
+      auto *index = min(max(unary(OpCode::Round_ni, scaled), f(0)), b.CreateFSub(n, f(1)));
+      return b.CreateFSub(b.CreateFMul(b.CreateFAdd(index, f(.5)), b.CreateFDiv(f(2), n)), f(1));
+    };
+    s = coordinate(s);
+    t = coordinate(t);
+    Value *coordinates[3] = {b.CreateSelect(z, b.CreateFMul(sign, s), s),
+                             b.CreateSelect(z, b.CreateFNeg(t), sign),
+                             b.CreateSelect(z, sign, b.CreateFMul(sign, t))};
+    b.CreateBr(joined);
+    for (unsigned axis = 0; axis < 3; ++axis) {
+      auto *coord = PHINode::Create(b.getFloatTy(), 2, "scorpi.cube.point.coord", call);
+      coord->addIncoming(d[axis], initial);
+      coord->addIncoming(coordinates[axis], center);
+      call->setArgOperand(3 + axis, coord);
+    }
+    call->setArgOperand(2, point);
+    call->setArgOperand(10, mip);
+  }
+
   void RewriteCubeSample(CallInst *call,ResourceKind kind) {
     std::set<Value *> seen;
     const bool minmaxFiltering = bindingPolicy ?
@@ -2266,6 +2339,12 @@ uint32_t ScorpiSamplerRequirements(DxilModule &dm) {
       std::set<Value *> seen;
       requirements |= SampleOffsetAxes(call, Kind(call->getArgOperand(1), dm, seen));
     }
+    if (op == OpCode::SampleLevel && !(requirements & SCORPI_SAMPLING_CUBE_POINT_LEVEL)) {
+      std::set<Value *> seen;
+      const auto kind = Kind(call->getArgOperand(1), dm, seen);
+      if (kind == ResourceKind::TextureCube || kind == ResourceKind::TextureCubeArray)
+        requirements |= SCORPI_SAMPLING_CUBE_POINT_LEVEL;
+    }
     if (requirements == SCORPI_SAMPLER_SPECIALIZATION_REQUIREMENTS) return requirements;
   }
   return requirements;
@@ -2428,6 +2507,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
           !(requirements(call->getArgOperand(1)) & (SCORPI_SAMPLING_TYPED_PREFIX |
               SCORPI_SAMPLING_TYPED_RGB32 | SCORPI_SAMPLING_TYPED_EXTENDED_PREFIX));
     }), calls.end());
+  std::vector<CallInst *> pointCubeSamples;
   if (options & (SCORPI_SHADER_NATIVE_TEXTURES | SCORPI_SHADER_BINDING_POLICY)) {
     // A clamp belongs to one instruction, not the entire shader. Ordinary
     // accesses remain untouched even when another sample needs emulation.
@@ -2453,7 +2533,24 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
               ((requirements(call->getArgOperand(1)) & (SCORPI_SAMPLING_RESOURCE_MIN_LOD | (feedbackUsed(call) || cubeComparison ? SCORPI_SAMPLING_SPARSE : 0))) ||
                (requirements(call->getArgOperand(2)) & (SCORPI_SAMPLING_REDUCTION |
                    ((sample.second == ResourceKind::TextureCube || sample.second == ResourceKind::TextureCubeArray) ? 0u : SCORPI_SAMPLING_CUSTOM_BORDER))))) return false;
-          return !instructionClamp(sample) && !feedbackUsed(call);
+          const bool ordinary = !instructionClamp(sample) && !feedbackUsed(call);
+          if (ordinary && cube && opcode == OpCode::SampleLevel &&
+              (sampler & SCORPI_SAMPLING_CUBE_POINT_LEVEL) &&
+              (options & SCORPI_SHADER_BINDING_POLICY) &&
+              !(sampler & (SCORPI_SAMPLING_CUSTOM_BORDER | SCORPI_SAMPLING_PIXEL_COORDINATES)) &&
+              !(requirements(call->getArgOperand(1)) & SCORPI_SAMPLING_SPARSE) &&
+              call->getType()->getStructElementType(0)->isFloatTy()) {
+            // A range union can include both point and linear samplers.
+            auto *handle = dyn_cast<CallInst>(call->getArgOperand(2));
+            if (Opcode(handle) == OpCode::AnnotateHandle)
+              handle = dyn_cast<CallInst>(handle->getArgOperand(1));
+            const auto producer = Opcode(handle);
+            const unsigned index = producer == OpCode::CreateHandle ? 3 :
+                producer == OpCode::CreateHandleFromBinding ? 2 :
+                producer == OpCode::CreateHandleFromHeap ? 1 : 0;
+            if (index && isa<ConstantInt>(handle->getArgOperand(index))) pointCubeSamples.push_back(call);
+          }
+          return ordinary;
         }), samples.end());
     textureLoads.erase(std::remove_if(textureLoads.begin(), textureLoads.end(),
         [&](CallInst *call) {
@@ -2472,7 +2569,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
   gradientBiasSamples.erase(std::remove_if(gradientBiasSamples.begin(),gradientBiasSamples.end(),
       [&](CallInst *call){return cubeGradients.count(call)!=0;}),gradientBiasSamples.end());
   if (rawLoads.empty() && calls.empty() && samples.empty() && textureLoads.empty() && bufferLoads.empty() &&
-      nullBufferAccesses.empty() && appendStores.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || fixedTrig || loweredIntegerArithmetic;
+      nullBufferAccesses.empty() && appendStores.empty() && pointCubeSamples.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || fixedTrig || loweredIntegerArithmetic;
   // Only statuses whose producers are replaced use our canonical 0/1 ABI.
   // Leave unrelated instructions' opaque statuses to the native converter.
   for(auto *check:feedbackChecks){
@@ -2521,7 +2618,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
       Lowering::ReplaceStatus(call, ConstantInt::getTrue(call->getContext()));
       return true;
     }), bufferLoads.end());
-  if (!calls.empty() || !samples.empty() || !textureLoads.empty() || !bufferLoads.empty() || !gradientBiasSamples.empty() || !computeLODs.empty()) {
+  if (!calls.empty() || !samples.empty() || !textureLoads.empty() || !bufferLoads.empty() || !pointCubeSamples.empty() || !gradientBiasSamples.empty() || !computeLODs.empty()) {
     if (space == UINT32_MAX)
       throw std::runtime_error("typed-buffer metadata root binding missing");
     Lowering lowering(dm, bindings, count, space, selfOffset, options, policy, policyCount);
@@ -2535,6 +2632,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
         options & SCORPI_SHADER_TYPED_DIMENSIONS_ONLY);
     for (auto *call : textureLoads) lowering.RewriteTextureLoad(call);
     for (auto &sample : samples) lowering.RewriteSample(sample.first,sample.second);
+    for (auto *call : pointCubeSamples) lowering.RewriteCubePointLevel(call);
     // Form fallback footprints from the original gradients first: their LOD
     // already includes sampler bias. Repair only the retained native sample.
     for (auto *call : gradientBiasSamples) lowering.RewriteGradientBias(call);
@@ -2565,7 +2663,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
         {b.getInt32(unsigned(OpCode::GetDimensions)), call->getArgOperand(1), UndefValue::get(b.getInt32Ty())});
     GuardBufferAccess(call, b.CreateICmpULT(call->getArgOperand(2), b.CreateExtractValue(dimensions, 0)));
   }
-  if (!samples.empty() || !feedbackChecks.empty() || !nullBufferAccesses.empty() || !appendStores.empty()) {
+  if (!samples.empty() || !pointCubeSamples.empty() || !feedbackChecks.empty() || !nullBufferAccesses.empty() || !appendStores.empty()) {
     // Canonicalize aggregate sample-result PHIs and dead descriptor arithmetic
     // before IR conversion. Conditional multi-sample shaders otherwise produce
     // AIR rejected by the Metal compiler's bitcode reader.
