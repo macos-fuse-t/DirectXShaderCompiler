@@ -738,7 +738,7 @@ public:
     for(auto *extract:statuses){extract->replaceAllUsesWith(b.CreateZExt(resident,b.getInt32Ty()));extract->eraseFromParent();}
   }
 
-  void RewriteCubePointLevel(CallInst *call) {
+  void RewriteCubePointLevel(CallInst *call, bool mipLinear) {
     auto *texture = call->getArgOperand(1), *sampler = call->getArgOperand(2);
     auto *minimum = Word(sampler, 5);
     auto *maximum = Word(sampler, 3);
@@ -757,7 +757,28 @@ public:
     // arithmetic before conversion even for very large explicit LOD inputs.
     lod = min(max(lod, f(0)), f(32));
     lod = b.CreateFMul(unary(OpCode::Round_ne, b.CreateFMul(lod, f(65536))), f(1.0 / 65536));
-    auto *mip = unary(OpCode::Round_ni, b.CreateFAdd(lod, f(.5)));
+    auto dimensions = [&] {
+      return Call(b, OpCode::GetDimensions, b.getInt32Ty(), {texture, b.getInt32(0)});
+    };
+    auto lastMip = [&](Value *dims) {
+      auto *levels = b.CreateExtractValue(dims, 3);
+      return b.CreateSelect(b.CreateICmpUGT(levels, b.getInt32(0)),
+                            b.CreateSub(levels, b.getInt32(1)), b.getInt32(0));
+    };
+    Value *dims = nullptr;
+    Value *last = nullptr;
+    Value *mip[2]{};
+    Value *weight = nullptr;
+    if (mipLinear) {
+      dims = dimensions();
+      last = lastMip(dims);
+      lod = min(lod, b.CreateUIToFP(last, b.getFloatTy()));
+      mip[0] = unary(OpCode::Round_ni, lod);
+      mip[1] = b.CreateFAdd(mip[0], f(1));
+      weight = b.CreateFSub(lod, mip[0]);
+    } else {
+      mip[0] = unary(OpCode::Round_ni, b.CreateFAdd(lod, f(.5)));
+    }
     Value *d[3] = {call->getArgOperand(3), call->getArgOperand(4), call->getArgOperand(5)};
     auto *ax = unary(OpCode::FAbs, d[0]), *ay = unary(OpCode::FAbs, d[1]), *az = unary(OpCode::FAbs, d[2]);
     auto *major = max(ax, max(ay, az));
@@ -775,40 +796,74 @@ public:
     b.SetInsertPoint(initial);
     b.CreateCondBr(b.CreateAnd(tie, finite), center, joined);
     b.SetInsertPoint(center);
-    auto *dims = Call(b, OpCode::GetDimensions, b.getInt32Ty(), {texture, b.getInt32(0)});
-    auto *levels = b.CreateExtractValue(dims, 3);
-    auto *last = b.CreateSelect(b.CreateICmpUGT(levels, b.getInt32(0)),
-                                b.CreateSub(levels, b.getInt32(1)), b.getInt32(0));
-    auto *requested = b.CreateFPToUI(mip, b.getInt32Ty());
-    auto *shift = b.CreateSelect(b.CreateICmpULT(last, requested), last, requested);
-    shift = b.CreateSelect(b.CreateICmpULT(shift, b.getInt32(32)), shift, b.getInt32(31));
-    auto *n = max(b.CreateUIToFP(b.CreateLShr(b.CreateExtractValue(dims, 0), shift), b.getFloatTy()), f(1));
-
+    if (!dims) {
+      dims = dimensions();
+      last = lastMip(dims);
+    }
+    auto *width = b.CreateExtractValue(dims, 0);
     // A tie selects Z or Y in D3D. Reconstruct the exact center on that
     // face so hardware coordinate rounding cannot cross either seam.
     auto *face = b.CreateSelect(z, d[2], d[1]);
     auto *sign = b.CreateSelect(b.CreateFCmpOLT(face, f(0)), f(-1), f(1));
     auto *s = b.CreateSelect(z, b.CreateFMul(sign, d[0]), d[0]);
     auto *t = b.CreateSelect(z, b.CreateFNeg(d[1]), b.CreateFMul(sign, d[2]));
-    auto coordinate = [&](Value *v) {
-      auto *scaled = b.CreateFMul(b.CreateFAdd(b.CreateFDiv(v, major), f(1)), b.CreateFMul(n, f(.5)));
-      auto *index = min(max(unary(OpCode::Round_ni, scaled), f(0)), b.CreateFSub(n, f(1)));
-      return b.CreateFSub(b.CreateFMul(b.CreateFAdd(index, f(.5)), b.CreateFDiv(f(2), n)), f(1));
-    };
-    s = coordinate(s);
-    t = coordinate(t);
-    Value *coordinates[3] = {b.CreateSelect(z, b.CreateFMul(sign, s), s),
-                             b.CreateSelect(z, b.CreateFNeg(t), sign),
-                             b.CreateSelect(z, sign, b.CreateFMul(sign, t))};
-    b.CreateBr(joined);
-    for (unsigned axis = 0; axis < 3; ++axis) {
-      auto *coord = PHINode::Create(b.getFloatTy(), 2, "scorpi.cube.point.coord", call);
-      coord->addIncoming(d[axis], initial);
-      coord->addIncoming(coordinates[axis], center);
-      call->setArgOperand(3 + axis, coord);
+    const unsigned mipCount = mipLinear ? 2 : 1;
+    Value *coordinates[2][3]{};
+    for (unsigned i = 0; i < mipCount; ++i) {
+      auto *requested = b.CreateFPToUI(mip[i], b.getInt32Ty());
+      auto *shift = b.CreateSelect(b.CreateICmpULT(last, requested), last, requested);
+      shift = b.CreateSelect(b.CreateICmpULT(shift, b.getInt32(32)), shift, b.getInt32(31));
+      auto *n = max(b.CreateUIToFP(b.CreateLShr(width, shift), b.getFloatTy()), f(1));
+      auto coordinate = [&](Value *v) {
+        auto *scaled = b.CreateFMul(b.CreateFAdd(b.CreateFDiv(v, major), f(1)), b.CreateFMul(n, f(.5)));
+        auto *index = min(max(unary(OpCode::Round_ni, scaled), f(0)), b.CreateFSub(n, f(1)));
+        return b.CreateFSub(b.CreateFMul(b.CreateFAdd(index, f(.5)), b.CreateFDiv(f(2), n)), f(1));
+      };
+      auto *u = coordinate(s);
+      auto *v = coordinate(t);
+      coordinates[i][0] = b.CreateSelect(z, b.CreateFMul(sign, u), u);
+      coordinates[i][1] = b.CreateSelect(z, b.CreateFNeg(v), sign);
+      coordinates[i][2] = b.CreateSelect(z, sign, b.CreateFMul(sign, v));
     }
+    b.CreateBr(joined);
+    for (unsigned i = 0; i < mipCount; ++i) {
+      for (unsigned axis = 0; axis < 3; ++axis) {
+        auto *coord = PHINode::Create(b.getFloatTy(), 2, "scorpi.cube.point.coord", call);
+        coord->addIncoming(d[axis], initial);
+        coord->addIncoming(coordinates[i][axis], center);
+        coordinates[i][axis] = coord;
+      }
+    }
+    for (unsigned axis = 0; axis < 3; ++axis) call->setArgOperand(3 + axis, coordinates[0][axis]);
     call->setArgOperand(2, point);
-    call->setArgOperand(10, mip);
+    call->setArgOperand(10, mip[0]);
+    if (!mipLinear) return;
+
+    // Blend at D3D's LOD precision using native point reads at each exact
+    // level. Skip the second fetch when its weight is zero.
+    std::vector<User *> originalUsers(call->user_begin(), call->user_end());
+    auto *after = joined->splitBasicBlock(call->getNextNode(), "scorpi.cube.point.end");
+    auto *second = BasicBlock::Create(call->getContext(), "scorpi.cube.point.next", fn, after);
+    joined->getTerminator()->eraseFromParent();
+    b.SetInsertPoint(joined);
+    b.CreateCondBr(b.CreateFCmpOGT(weight, f(0)), second, after);
+    b.SetInsertPoint(second);
+    auto *next = cast<CallInst>(call->clone());
+    b.Insert(next);
+    for (unsigned axis = 0; axis < 3; ++axis) next->setArgOperand(3 + axis, coordinates[1][axis]);
+    next->setArgOperand(10, mip[1]);
+    auto *firstWeight = b.CreateFSub(f(1), weight);
+    Value *blended = call;
+    for (unsigned c = 0; c < 4; ++c) {
+      auto *first = b.CreateFMul(b.CreateExtractValue(call, c), firstWeight);
+      auto *other = b.CreateFMul(b.CreateExtractValue(next, c), weight);
+      blended = b.CreateInsertValue(blended, b.CreateFAdd(first, other), c);
+    }
+    b.CreateBr(after);
+    auto *result = PHINode::Create(call->getType(), 2, "scorpi.cube.point.result", &*after->begin());
+    result->addIncoming(call, joined);
+    result->addIncoming(blended, second);
+    for (auto *user : originalUsers) user->replaceUsesOfWith(call, result);
   }
 
   void RewriteCubeSample(CallInst *call,ResourceKind kind) {
@@ -2343,7 +2398,7 @@ uint32_t ScorpiSamplerRequirements(DxilModule &dm) {
       std::set<Value *> seen;
       const auto kind = Kind(call->getArgOperand(1), dm, seen);
       if (kind == ResourceKind::TextureCube || kind == ResourceKind::TextureCubeArray)
-        requirements |= SCORPI_SAMPLING_CUBE_POINT_LEVEL;
+        requirements |= SCORPI_SAMPLING_CUBE_POINT_LEVEL | SCORPI_SAMPLING_CUBE_MIP_LINEAR;
     }
     if (requirements == SCORPI_SAMPLER_SPECIALIZATION_REQUIREMENTS) return requirements;
   }
@@ -2507,7 +2562,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
           !(requirements(call->getArgOperand(1)) & (SCORPI_SAMPLING_TYPED_PREFIX |
               SCORPI_SAMPLING_TYPED_RGB32 | SCORPI_SAMPLING_TYPED_EXTENDED_PREFIX));
     }), calls.end());
-  std::vector<CallInst *> pointCubeSamples;
+  std::vector<std::pair<CallInst *, bool>> pointCubeSamples;
   if (options & (SCORPI_SHADER_NATIVE_TEXTURES | SCORPI_SHADER_BINDING_POLICY)) {
     // A clamp belongs to one instruction, not the entire shader. Ordinary
     // accesses remain untouched even when another sample needs emulation.
@@ -2548,7 +2603,8 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
             const unsigned index = producer == OpCode::CreateHandle ? 3 :
                 producer == OpCode::CreateHandleFromBinding ? 2 :
                 producer == OpCode::CreateHandleFromHeap ? 1 : 0;
-            if (index && isa<ConstantInt>(handle->getArgOperand(index))) pointCubeSamples.push_back(call);
+            if (index && isa<ConstantInt>(handle->getArgOperand(index)))
+              pointCubeSamples.emplace_back(call, (sampler & SCORPI_SAMPLING_CUBE_MIP_LINEAR) != 0);
           }
           return ordinary;
         }), samples.end());
@@ -2632,7 +2688,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
         options & SCORPI_SHADER_TYPED_DIMENSIONS_ONLY);
     for (auto *call : textureLoads) lowering.RewriteTextureLoad(call);
     for (auto &sample : samples) lowering.RewriteSample(sample.first,sample.second);
-    for (auto *call : pointCubeSamples) lowering.RewriteCubePointLevel(call);
+    for (auto &sample : pointCubeSamples) lowering.RewriteCubePointLevel(sample.first, sample.second);
     // Form fallback footprints from the original gradients first: their LOD
     // already includes sampler bias. Repair only the retained native sample.
     for (auto *call : gradientBiasSamples) lowering.RewriteGradientBias(call);
