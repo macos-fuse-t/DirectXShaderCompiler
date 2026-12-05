@@ -2124,6 +2124,34 @@ static bool FlushFp32Math(DxilModule &dm, uint32_t options) {
   return changed;
 }
 
+// The native converter rejects IsNormal. Classify the IEEE exponent with
+// integer operations so fast-math and denormal modes cannot change the result.
+static bool LowerIsNormal(DxilModule &dm) {
+  std::vector<CallInst *> calls;
+  for (auto &function : *dm.GetModule()) for (auto &block : function)
+    for (auto &instruction : block)
+      if (Opcode(&instruction) == OpCode::IsNormal)
+        calls.push_back(cast<CallInst>(&instruction));
+  for (auto *call : calls) {
+    auto *value = call->getArgOperand(1);
+    auto *type = value->getType();
+    const unsigned width = type->isHalfTy() ? 16 : type->isFloatTy() ? 32 : type->isDoubleTy() ? 64 : 0;
+    if (!width) throw std::runtime_error("unsupported IsNormal operand type");
+    const unsigned fraction = width == 16 ? 10 : width == 32 ? 23 : 52;
+    const uint64_t unit = uint64_t(1) << fraction;
+    const uint64_t mask = ((uint64_t(1) << (width - fraction - 1)) - 1) << fraction;
+    IRBuilder<> b(call);
+    auto *integer = IntegerType::get(call->getContext(), width);
+    auto *exponent = b.CreateAnd(b.CreateBitCast(value, integer), ConstantInt::get(integer, mask));
+    // Unsigned subtraction wraps exponent zero above the accepted interval.
+    auto *normal = b.CreateICmpULT(b.CreateSub(exponent, ConstantInt::get(integer, unit)),
+        ConstantInt::get(integer, mask - unit));
+    call->replaceAllUsesWith(normal);
+    call->eraseFromParent();
+  }
+  return !calls.empty();
+}
+
 // Native converted Sin/Cos return zero for nonfinite inputs, including with
 // DisableNanInfOptimization. Preserve native finite arithmetic; share one
 // integer classification across Sin/Cos using the same SSA input. Integer
@@ -2748,6 +2776,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
   std::vector<CallInst *> appendStores;
   std::vector<ExtractValueInst *> textureSampleCounts;
   const bool loweredIntegerArithmetic = LowerExtendedIntegerArithmetic(dm);
+  const bool loweredIsNormal = LowerIsNormal(dm);
   const bool fixedTrig = FixNonfiniteTrig(dm);
   const bool flushedMath = FlushFp32Math(dm, options);
   for (auto &f : *dm.GetModule()) for (auto &block : f) for (auto &inst : block) {
@@ -2945,7 +2974,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
       [&](CallInst *call){return cubeGradients.count(call)!=0;}),gradientBiasSamples.end());
   if (rawLoads.empty() && calls.empty() && samples.empty() && textureLoads.empty() && bufferLoads.empty() &&
       nullBufferAccesses.empty() && appendStores.empty() && textureSampleCounts.empty() &&
-      rootDimensions.empty() && pointCubeSamples.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || fixedTrig || loweredIntegerArithmetic;
+      rootDimensions.empty() && pointCubeSamples.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || loweredIsNormal || fixedTrig || loweredIntegerArithmetic;
   // Only statuses whose producers are replaced use our canonical 0/1 ABI.
   // Leave unrelated instructions' opaque statuses to the native converter.
   for(auto *check:feedbackChecks){
