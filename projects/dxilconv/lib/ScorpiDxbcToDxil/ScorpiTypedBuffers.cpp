@@ -2107,16 +2107,33 @@ static bool FlushFp32Math(DxilModule &dm, uint32_t options) {
 // DisableNanInfOptimization. Preserve native finite arithmetic; share one
 // integer classification across Sin/Cos using the same SSA input. Integer
 // classification remains valid even when the original shader permits fast math.
+// Native Htan overflows for large positive inputs. Bound those inputs where
+// tanh already rounds to one, retaining native arithmetic for ordinary values.
 static bool FixNonfiniteTrig(DxilModule &dm) {
   std::vector<CallInst *> calls;
   for (auto &f : *dm.GetModule()) for (auto &block : f) for (auto &inst : block)
     if (auto *call = dyn_cast<CallInst>(&inst))
-      if (call->getType()->isFloatTy() &&
-          (Opcode(call) == OpCode::Sin || Opcode(call) == OpCode::Cos))
+      if ((call->getType()->isFloatTy() &&
+              (Opcode(call) == OpCode::Sin || Opcode(call) == OpCode::Cos ||
+                  Opcode(call) == OpCode::Htan)) ||
+          (call->getType()->isHalfTy() && Opcode(call) == OpCode::Htan))
         calls.push_back(call);
   std::map<Value *, Value *> nonfinite;
   for (auto *call : calls) {
     auto *value = call->getArgOperand(1);
+    if (Opcode(call) == OpCode::Htan) {
+      IRBuilder<> b(call);
+      const bool half = value->getType()->isHalfTy();
+      auto *integer = half ? b.getInt16Ty() : b.getInt32Ty();
+      auto *bits = b.CreateBitCast(value, integer);
+      auto *above = b.CreateICmpUGT(bits,
+          ConstantInt::get(integer, half ? 0x4c00u : 0x41800000u));
+      auto *notNan = b.CreateICmpULE(bits,
+          ConstantInt::get(integer, half ? 0x7c00u : 0x7f800000u));
+      call->setArgOperand(1, b.CreateSelect(b.CreateAnd(above, notNan),
+          ConstantFP::get(value->getType(), 16.0), value));
+      continue;
+    }
     auto found = nonfinite.find(value);
     if (found == nonfinite.end()) {
       Instruction *position = call;
