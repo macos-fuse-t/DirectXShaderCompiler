@@ -2148,10 +2148,27 @@ static bool LowerExtendedIntegerArithmetic(DxilModule &dm) {
   for (auto &f : *dm.GetModule()) for (auto &block : f) for (auto &inst : block)
     if (auto *call = dyn_cast<CallInst>(&inst))
       if (Opcode(call) == OpCode::IMul || Opcode(call) == OpCode::UMul ||
-          Opcode(call) == OpCode::UAddc || Opcode(call) == OpCode::USubb)
+          Opcode(call) == OpCode::UAddc || Opcode(call) == OpCode::USubb ||
+          ((Opcode(call) == OpCode::FirstbitHi || Opcode(call) == OpCode::FirstbitSHi) &&
+           call->getArgOperand(1)->getType()->isIntegerTy(16)))
         calls.push_back(call);
   for (auto *call : calls) {
     IRBuilder<> b(call);
+    const auto op = Opcode(call);
+    if (op == OpCode::FirstbitHi || op == OpCode::FirstbitSHi) {
+      // Native conversion of the i16 overload emits an ill-typed AIR binary
+      // operation. Widen only these overloads, preserving DXIL's leading-bit
+      // count and all-zero/all-sign-bit sentinel before the HLSL index fixup.
+      auto *input = call->getArgOperand(1);
+      input = op == OpCode::FirstbitSHi ? b.CreateSExt(input, b.getInt32Ty()) :
+          b.CreateZExt(input, b.getInt32Ty());
+      auto *wide = b.CreateCall(dm.GetOP()->GetOpFunc(op, b.getInt32Ty()),
+          {b.getInt32(static_cast<unsigned>(op)), input});
+      auto *count = b.CreateSub(wide, b.getInt32(16));
+      call->replaceAllUsesWith(b.CreateSelect(b.CreateICmpEQ(wide, b.getInt32(-1)), wide, count));
+      call->eraseFromParent();
+      continue;
+    }
     auto *a = call->getArgOperand(1), *c = call->getArgOperand(2);
     if (Opcode(call) == OpCode::UAddc || Opcode(call) == OpCode::USubb) {
       const bool add = Opcode(call) == OpCode::UAddc;
