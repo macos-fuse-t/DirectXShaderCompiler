@@ -2715,6 +2715,30 @@ static bool RemoveIgnoredEarlyDepthOutputs(hlsl::DxilModule &dm) {
   return true;
 }
 
+extern "C" int ScorpiInspectRootBufferDimensionMask(const void *code, size_t size,
+    const void *metadata, size_t metadata_size,
+    const ScorpiTypedBufferBinding *bindings, size_t binding_count, uint64_t *mask) {
+  if (!code || !size || !mask || (!bindings && binding_count) || binding_count > 64)
+    return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
+  *mask = 0;
+  try {
+    DxcMallocScope malloc_scope;
+    auto normalized = ConvertToDxilBinary(code, size, metadata, metadata_size);
+    auto *container = reinterpret_cast<const hlsl::DxilContainerHeader *>(normalized.data());
+    auto *program = hlsl::GetDxilProgramHeader(container, hlsl::DFCC_DXIL);
+    if (!program) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+    llvm::LLVMContext context;
+    auto buffer = llvm::MemoryBuffer::getMemBuffer(llvm::StringRef(
+        hlsl::GetDxilBitcodeData(program), hlsl::GetDxilBitcodeSize(program)), "root-buffer-dimensions", false);
+    auto parsed = llvm::parseBitcodeFile(buffer->getMemBufferRef(), context);
+    if (!parsed) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+    auto *dm = hlsl::DxilModule::TryGetDxilModule(parsed.get().get());
+    if (!dm) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+    *mask = ScorpiRootBufferDimensionMask(*dm, bindings, binding_count);
+    return SCORPI_DXBC_TO_DXIL_OK;
+  } catch (...) { return SCORPI_DXBC_TO_DXIL_INVALID_SHADER; }
+}
+
 extern "C" int ScorpiLowerTypedBufferViewsWithSamplingPolicy(const void *code, size_t size,
     const ScorpiTypedBufferBinding *bindings, size_t binding_count,
     uint32_t metadata_space, uint32_t self_offset, uint32_t options,

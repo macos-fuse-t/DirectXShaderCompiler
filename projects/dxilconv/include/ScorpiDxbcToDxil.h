@@ -429,6 +429,14 @@ typedef struct ScorpiTypedBufferBinding {
   uint32_t root_offset, table_offset;
   uint32_t feedback_offset;
 } ScorpiTypedBufferBinding;
+// Per-root remaining byte length, populated only for pipelines with queries.
+#define SCORPI_ROOT_BUFFER_LENGTH_WORD 2u
+// Binding indices map to mask bits; at most 64 root parameters are accepted.
+SCORPI_DXBC_TO_DXIL_EXPORT int
+ScorpiInspectRootBufferDimensionMask(const void *code, size_t size,
+    const void *metadata, size_t metadata_size,
+    const ScorpiTypedBufferBinding *bindings, size_t binding_count,
+    uint64_t *mask);
 // Reflection only: declared reachable SRV/sampler register ranges. No rewriting.
 // Set bindings=nullptr to query the count; count is input capacity on fill.
 typedef struct ScorpiSamplingBinding {

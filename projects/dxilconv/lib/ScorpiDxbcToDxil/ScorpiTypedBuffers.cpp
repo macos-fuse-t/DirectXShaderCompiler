@@ -499,6 +499,27 @@ public:
     return words[key] = Load(b, metadata, b.CreateAdd(offset, b.getInt32(word * 4)));
   }
 
+  void RewriteRootBufferDimensions(CallInst *call) {
+    auto *handle = call->getArgOperand(1);
+    auto *low = Word(handle, SCORPI_ROOT_BUFFER_LENGTH_WORD, false, true);
+    auto *high = Word(handle, SCORPI_ROOT_BUFFER_LENGTH_WORD + 1, false, true);
+    IRBuilder<> b(call);
+    auto *bytes = b.CreateOr(b.CreateZExt(low, b.getInt64Ty()),
+        b.CreateShl(b.CreateZExt(high, b.getInt64Ty()), b.getInt64(32)));
+    std::set<Value *> seen;
+    Value *count = bytes;
+    if (Kind(handle, dm, seen) == ResourceKind::StructuredBuffer) {
+      seen.clear();
+      const auto stride = StructuredStride(handle, dm, seen);
+      if (!stride) throw std::runtime_error("root-buffer dimension query has no structure stride");
+      count = b.CreateUDiv(bytes, b.getInt64(stride));
+    }
+    auto *dimensions = b.CreateInsertValue(UndefValue::get(call->getType()),
+        b.CreateTrunc(count, b.getInt32Ty()), 0);
+    call->replaceAllUsesWith(dimensions);
+    call->eraseFromParent();
+  }
+
   void RewriteLogicalSampleCount(ExtractValueInst *count) {
     auto *query = cast<CallInst>(count->getAggregateOperand());
     // D3D11 can bind single-sample storage to a multisampled shader view.
@@ -2721,6 +2742,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
   std::vector<CallInst *> textureLoads;
   std::vector<CallInst *> bufferLoads;
   std::vector<CallInst *> rawLoads;
+  std::vector<CallInst *> rootDimensions;
   std::vector<CallInst *> feedbackChecks;
   std::vector<CallInst *> nullBufferAccesses;
   std::vector<CallInst *> appendStores;
@@ -2801,12 +2823,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
       bool rootDescriptor = false;
       seen.clear();
       RawHandleHasBounds(dm, call->getArgOperand(1), bindings, count, seen, &rootDescriptor);
-      // Native root descriptors contain only an address. The converter builds
-      // malformed AIR for a size query instead of returning an IRError. Until
-      // explicit root-buffer size metadata is implemented, fail compilation
-      // here without inventing dimensions or crashing the renderer process.
-      if (rootDescriptor)
-        throw std::runtime_error("root-buffer GetDimensions requires unsupported root-buffer size metadata");
+      if (rootDescriptor) rootDimensions.push_back(call);
     }
     if (kind == ResourceKind::TypedBuffer) calls.push_back(call);
   }
@@ -2928,7 +2945,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
       [&](CallInst *call){return cubeGradients.count(call)!=0;}),gradientBiasSamples.end());
   if (rawLoads.empty() && calls.empty() && samples.empty() && textureLoads.empty() && bufferLoads.empty() &&
       nullBufferAccesses.empty() && appendStores.empty() && textureSampleCounts.empty() &&
-      pointCubeSamples.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || fixedTrig || loweredIntegerArithmetic;
+      rootDimensions.empty() && pointCubeSamples.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || fixedTrig || loweredIntegerArithmetic;
   // Only statuses whose producers are replaced use our canonical 0/1 ABI.
   // Leave unrelated instructions' opaque statuses to the native converter.
   for(auto *check:feedbackChecks){
@@ -2977,11 +2994,12 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
       Lowering::ReplaceStatus(call, ConstantInt::getTrue(call->getContext()));
       return true;
     }), bufferLoads.end());
-  if (!calls.empty() || !samples.empty() || !textureLoads.empty() || !bufferLoads.empty() ||
+  if (!rootDimensions.empty() || !calls.empty() || !samples.empty() || !textureLoads.empty() || !bufferLoads.empty() ||
       !textureSampleCounts.empty() || !pointCubeSamples.empty() || !gradientBiasSamples.empty() || !computeLODs.empty()) {
     if (space == UINT32_MAX)
       throw std::runtime_error("typed-buffer metadata root binding missing");
     Lowering lowering(dm, bindings, count, space, selfOffset, options, policy, policyCount);
+    for (auto *call : rootDimensions) lowering.RewriteRootBufferDimensions(call);
     for (auto *count : textureSampleCounts) lowering.RewriteLogicalSampleCount(count);
     for (auto *call : bufferLoads) lowering.RewriteBufferStatus(call);
     for (auto *call : calls) lowering.Rewrite(call,
@@ -3065,4 +3083,24 @@ llvm::Value *ScorpiAtomic64Origin(hlsl::DxilModule &dm, llvm::Value *handle,
     const ScorpiTypedBufferBinding *bindings, size_t count, uint32_t space) {
   Lowering lowering(dm, bindings, count, space, 0, 0, nullptr, 0);
   return lowering.Word(handle, SCORPI_ATOMIC64_ORIGIN_WORD, true);
+}
+
+uint64_t ScorpiRootBufferDimensionMask(hlsl::DxilModule &dm,
+    const ScorpiTypedBufferBinding *bindings, size_t count) {
+  uint64_t mask = 0;
+  for (auto &function : *dm.GetModule()) for (auto &block : function)
+    for (auto &instruction : block) {
+      auto *call = dyn_cast<CallInst>(&instruction);
+      if (Opcode(call) != OpCode::GetDimensions) continue;
+      std::set<Value *> seen;
+      const auto kind = Kind(call->getArgOperand(1), dm, seen);
+      if (kind != ResourceKind::RawBuffer && kind != ResourceKind::StructuredBuffer) continue;
+      for (size_t i = 0; i < count; ++i) {
+        if (bindings[i].table_offset != UINT32_MAX || !bindings[i].count) continue;
+        bool root = false; seen.clear();
+        RawHandleHasBounds(dm, call->getArgOperand(1), bindings + i, 1, seen, &root);
+        if (root) mask |= uint64_t(1) << i;
+      }
+    }
+  return mask;
 }

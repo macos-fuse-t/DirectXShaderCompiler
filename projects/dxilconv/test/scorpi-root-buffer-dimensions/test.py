@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reject unsupported root-buffer size queries before native compilation.
+"""Lower root-buffer size queries without changing ordinary bindings.
 
 Usage: test.py <DXC build> [fixture output directory]
 The same query must remain native for table bindings; ordinary root-buffer
@@ -28,17 +28,23 @@ lower.restype = C.c_int
 dxc = build / 'bin/dxc'
 if not dxc.exists(): dxc = build / 'bin/dxc-3.7'
 
-def adapt(code, cls, table, reject):
+def adapt(code, cls, table, rewrite):
     bindings = (Binding * 2)(Binding(cls, 7, 3, 1, 0, 0 if table else 0xffffffff, 64),
                             Binding(1, 1, 0, 1, 8, 0xffffffff, 96))
+    mask = C.c_uint64()
+    inspect = lib.ScorpiInspectRootBufferDimensionMask
+    inspect.argtypes = [C.c_void_p,C.c_size_t,C.c_void_p,C.c_size_t,C.POINTER(Binding),C.c_size_t,C.POINTER(C.c_uint64)]
+    inspect.restype = C.c_int
+    assert inspect(code,len(code),None,0,bindings,len(bindings),C.byref(mask)) == 0
+    assert mask.value == int(rewrite), (mask.value,table,rewrite)
     binary, size, error = C.c_void_p(), C.c_size_t(), C.create_string_buffer(1024)
     status = lower(code, len(code), bindings, len(bindings), 100, 0, 8,
                    None, 0, C.byref(binary), C.byref(size), error, len(error))
     try:
-        if reject:
-            assert status == 4, (status, error.value)
-            assert b'root-buffer GetDimensions' in error.value, error.value
-            assert not binary.value and size.value == 0
+        assert status == 0, (status, error.value)
+        assert not error.value, error.value
+        if rewrite:
+            assert binary.value and size.value, 'root size query must use private metadata'
         else:
             assert status == 0, (status, error.value)
             assert not error.value, error.value
@@ -70,9 +76,9 @@ with tempfile.TemporaryDirectory(prefix='scorpi-root-dimensions-') as directory:
                     subprocess.run([str(dxc), '-T', 'cs_' + model, '-E', 'main',
                                     '-Fo', str(bytecode), str(source)], check=True)
                     code = bytecode.read_bytes()
-                    adapt(code, int(writable), table=True, reject=False)
-                    adapt(code, int(writable), table=False, reject=query)
+                    adapt(code, int(writable), table=True, rewrite=False)
+                    adapt(code, int(writable), table=False, rewrite=query)
                     if output:
                         (output / source.name).write_text(source.read_text())
                         (output / bytecode.name).write_bytes(code)
-                    print('PASS', name, 'table query/load unchanged; root query rejected or load unchanged')
+                    print('PASS', name, 'table query/load unchanged; root query lowered or load unchanged')

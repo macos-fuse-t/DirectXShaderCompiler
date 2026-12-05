@@ -15,3 +15,6 @@ bool ScorpiLowerTypedBuffers(hlsl::DxilModule &module,
 
 llvm::Value *ScorpiAtomic64Origin(hlsl::DxilModule &, llvm::Value *,
     const ScorpiTypedBufferBinding *, size_t, uint32_t);
+
+uint64_t ScorpiRootBufferDimensionMask(hlsl::DxilModule &,
+    const ScorpiTypedBufferBinding *, size_t);
