@@ -2124,6 +2124,31 @@ static bool FlushFp32Math(DxilModule &dm, uint32_t options) {
   return changed;
 }
 
+// D3D unsigned division produces all ones for both outputs on a zero divisor.
+// Native division/remainder do not consistently preserve that result. Leave
+// proven nonzero divisors and shaders without these operations untouched.
+static bool LowerUnsignedDivisionZero(DxilModule &dm) {
+  std::vector<BinaryOperator *> divisions;
+  for (auto &function : *dm.GetModule()) for (auto &block : function)
+    for (auto &instruction : block)
+      if ((instruction.getOpcode() == Instruction::URem || instruction.getOpcode() == Instruction::UDiv) &&
+          instruction.getType()->isIntegerTy(32) &&
+          !isKnownNonZero(instruction.getOperand(1), dm.GetModule()->getDataLayout()))
+        divisions.push_back(cast<BinaryOperator>(&instruction));
+  for (auto *division : divisions) {
+    IRBuilder<> b(division);
+    auto *divisor = division->getOperand(1);
+    auto *zero = b.CreateICmpEQ(divisor, b.getInt32(0));
+    // Do not feed zero to LLVM's undefined operation, including after native
+    // optimization/speculation. Ordinary nonzero arithmetic remains native.
+    auto *safeDivisor = b.CreateSelect(zero, b.getInt32(1), divisor);
+    auto *value = b.CreateBinOp(Instruction::BinaryOps(division->getOpcode()), division->getOperand(0), safeDivisor);
+    division->replaceAllUsesWith(b.CreateSelect(zero, b.getInt32(UINT32_MAX), value));
+    division->eraseFromParent();
+  }
+  return !divisions.empty();
+}
+
 // The native converter rejects IsNormal. Classify the IEEE exponent with
 // integer operations so fast-math and denormal modes cannot change the result.
 static bool LowerIsNormal(DxilModule &dm) {
@@ -2776,6 +2801,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
   std::vector<CallInst *> appendStores;
   std::vector<ExtractValueInst *> textureSampleCounts;
   const bool loweredIntegerArithmetic = LowerExtendedIntegerArithmetic(dm);
+  const bool loweredUnsignedDivision = LowerUnsignedDivisionZero(dm);
   const bool loweredIsNormal = LowerIsNormal(dm);
   const bool fixedTrig = FixNonfiniteTrig(dm);
   const bool flushedMath = FlushFp32Math(dm, options);
@@ -2974,7 +3000,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
       [&](CallInst *call){return cubeGradients.count(call)!=0;}),gradientBiasSamples.end());
   if (rawLoads.empty() && calls.empty() && samples.empty() && textureLoads.empty() && bufferLoads.empty() &&
       nullBufferAccesses.empty() && appendStores.empty() && textureSampleCounts.empty() &&
-      rootDimensions.empty() && pointCubeSamples.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || loweredIsNormal || fixedTrig || loweredIntegerArithmetic;
+      rootDimensions.empty() && pointCubeSamples.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || loweredUnsignedDivision || loweredIsNormal || fixedTrig || loweredIntegerArithmetic;
   // Only statuses whose producers are replaced use our canonical 0/1 ABI.
   // Leave unrelated instructions' opaque statuses to the native converter.
   for(auto *check:feedbackChecks){
