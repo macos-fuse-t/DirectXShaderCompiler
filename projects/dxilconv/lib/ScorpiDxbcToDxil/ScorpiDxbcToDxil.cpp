@@ -3147,7 +3147,7 @@ static int CreateGeometryCaptureBinary(
     std::string error;
     if (!dxil) throw std::runtime_error("missing DXIL module");
     phase = "inline legacy subroutines";
-    ScorpiInlineDxbcSubroutines(*dxil);
+    ScorpiInlineDxbcCaptureSubroutines(*dxil);
     phase = "generate capture IR";
     std::unique_ptr<llvm::Module> generated;
     if (patch_capture_domain) {

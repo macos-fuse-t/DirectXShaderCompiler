@@ -12,7 +12,6 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/LegacyPassManager.h"
-#include "llvm/Analysis/CallGraph.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/IPO.h"
@@ -2292,11 +2291,13 @@ static bool LowerExtendedIntegerArithmetic(DxilModule &dm) {
   return !calls.empty();
 }
 
-bool ScorpiInlineDxbcSubroutines(DxilModule &dm) {
+template <bool interface_helpers>
+static bool InlineDxbcSubroutines(DxilModule &dm) {
   std::vector<Function *> subroutines;
   for (auto &function : *dm.GetModule())
     if (function.hasLocalLinkage() && !function.isDeclaration() &&
-        function.getName().startswith("dx.label."))
+        (function.getName().startswith("dx.label.") ||
+         (interface_helpers && function.getName().startswith("dx.fb."))))
       subroutines.push_back(&function);
   const bool inlinedSubroutines = !subroutines.empty();
   if (inlinedSubroutines) {
@@ -2304,10 +2305,10 @@ bool ScorpiInlineDxbcSubroutines(DxilModule &dm) {
       auto *call = dyn_cast_or_null<CallInst>(value);
       auto *function = call ? call->getCalledFunction() : nullptr;
       return function && function->hasLocalLinkage() && !function->isDeclaration() &&
-          function->getName().startswith("dx.label.") ? call : nullptr;
+          (function->getName().startswith("dx.label.") ||
+           (interface_helpers && function->getName().startswith("dx.fb."))) ? call : nullptr;
     };
     {
-      CallGraph graph(*dm.GetModule());
       std::vector<std::pair<WeakTrackingVH, unsigned>> pending;
       for (auto &function : *dm.GetModule())
         if (std::find(subroutines.begin(), subroutines.end(), &function) == subroutines.end())
@@ -2317,19 +2318,39 @@ bool ScorpiInlineDxbcSubroutines(DxilModule &dm) {
         auto item = pending.back(); pending.pop_back();
         auto *call = legacyCall(item.first);
         if (!call) continue;
-        // SM4/5 CALL is a no-op when its 32-entry return stack is full.
+        // SM4/5 calls are a no-op when their 32-entry return stack is full.
         // Expand per call site: a shared helper can be reached at both the
         // boundary and a shallower depth. No runtime depth tracking is needed.
         if (item.second == 32) {
-          graph[call->getParent()->getParent()]->removeCallEdgeFor(call);
           call->eraseFromParent();
           continue;
         }
-        InlineFunctionInfo info(&graph);
+        auto *block = call->getParent();
+        auto *previous = call->getPrevNode();
+        WeakTrackingVH following(call->getNextNode());
+        auto *afterBlock = block->getNextNode();
+        InlineFunctionInfo info;
         if (!InlineFunction(call, info, false))
           throw std::runtime_error("cannot inline DXBC subroutine");
-        for (auto &nested : info.InlinedCalls)
-          if (auto *next = legacyCall(nested)) pending.emplace_back(next, item.second + 1);
+        // InlineFunction inserts the cloned body between the original call's
+        // neighbours. Track only that interval: maintaining a call graph makes
+        // each expansion scan all of the caller's accumulated call edges.
+        // A musttail expansion can delete the following return; in that case
+        // the original next block still bounds the inserted body.
+        auto *inst = previous ? previous->getNextNode() : &block->front();
+        while (block != afterBlock) {
+          while (inst) {
+            if (inst == following) break;
+            if (auto *next = legacyCall(inst))
+              pending.emplace_back(next, item.second + 1);
+            inst = inst->getNextNode();
+          }
+          if (inst) break;
+          block = block->getNextNode();
+          if (block == afterBlock) break;
+          if (!block) throw std::runtime_error("invalid inlined DXBC subroutine interval");
+          inst = &block->front();
+        }
       }
     }
     // All reachable call sites are expanded. Drop the original helper bodies
@@ -2339,7 +2360,7 @@ bool ScorpiInlineDxbcSubroutines(DxilModule &dm) {
       dm.RemoveFunction(function);
       function->eraseFromParent();
     }
-    // DXBC call/label helpers share the thread's temporary-register globals.
+    // DXBC label and interface helpers share the thread's temporary globals.
     // Inline them before native conversion, then promote that storage to SSA.
     // Ordinary shaders never run these passes.
     legacy::PassManager cleanup;
@@ -2350,6 +2371,15 @@ bool ScorpiInlineDxbcSubroutines(DxilModule &dm) {
     cleanup.run(*dm.GetModule());
   }
   return inlinedSubroutines;
+}
+
+bool ScorpiInlineDxbcSubroutines(DxilModule &dm) {
+  // Native conversion handles interface functions without flattening them.
+  return InlineDxbcSubroutines<false>(dm);
+}
+
+bool ScorpiInlineDxbcCaptureSubroutines(DxilModule &dm) {
+  return InlineDxbcSubroutines<true>(dm);
 }
 
 namespace {

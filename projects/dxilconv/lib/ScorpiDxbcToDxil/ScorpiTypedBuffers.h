@@ -3,6 +3,7 @@
 namespace llvm { class CallInst; class Value; }
 namespace hlsl { class DxilModule; }
 bool ScorpiInlineDxbcSubroutines(hlsl::DxilModule &module);
+bool ScorpiInlineDxbcCaptureSubroutines(hlsl::DxilModule &module);
 bool ScorpiWidenMinimumPrecisionIO(hlsl::DxilModule &module);
 uint32_t ScorpiSamplerRequirements(hlsl::DxilModule &module, bool reflectOffsetTextures = false);
 bool ScorpiRawHandleUsesAlignedLoad(hlsl::DxilModule &module, llvm::CallInst *handle);
