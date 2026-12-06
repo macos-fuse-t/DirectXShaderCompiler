@@ -227,34 +227,50 @@ SignatureView ParseSignatures(const void *signature_dump,
   const auto *data = static_cast<const uint8_t *>(signature_dump);
   const auto *metadata =
       reinterpret_cast<const ScorpiShaderSignatureMetadata *>(data);
-  if (metadata->version != SCORPI_SHADER_SIGNATURE_METADATA_VERSION) {
+  const bool backend_metadata = metadata->version == 1;
+  if (!backend_metadata &&
+      metadata->version != SCORPI_SHADER_SIGNATURE_METADATA_VERSION) {
     throw std::runtime_error("unsupported signature metadata version");
   }
-  if (metadata->signature_entry_size !=
-      sizeof(ScorpiShaderSignatureEntry)) {
+  // The Windows backend carries the packed DDI layout. Standalone converter
+  // clients use the six-DWORD v2 layout; these are distinct internal ABIs.
+  static_assert(sizeof(D3D12DDIARG_SIGNATURE_ENTRY_0012) == 20,
+                "backend signature entry layout changed");
+  const auto entry_size = backend_metadata ? 20u : sizeof(ScorpiShaderSignatureEntry);
+  if (metadata->signature_entry_size != entry_size) {
     throw std::runtime_error("signature entry size does not match DXC");
   }
 
   const uint32_t allowed = SCORPI_SHADER_SIGNATURE_STREAM_OUTPUT_ONLY |
-      SCORPI_SHADER_SIGNATURE_RASTERIZED_STREAM | SCORPI_SHADER_SIGNATURE_RASTERIZED_STREAM_MASK;
+      SCORPI_SHADER_SIGNATURE_RASTERIZED_STREAM | SCORPI_SHADER_SIGNATURE_RASTERIZED_STREAM_MASK |
+      (backend_metadata ? SCORPI_SHADER_BACKEND_REGISTER_LINKAGE : 0);
   if ((metadata->flags & ~allowed) ||
       ((metadata->flags & SCORPI_SHADER_SIGNATURE_RASTERIZED_STREAM_MASK) &&
        !(metadata->flags & SCORPI_SHADER_SIGNATURE_RASTERIZED_STREAM)) ||
       ((metadata->flags & SCORPI_SHADER_SIGNATURE_STREAM_OUTPUT_ONLY) &&
        (metadata->flags & SCORPI_SHADER_SIGNATURE_RASTERIZED_STREAM)))
     throw std::runtime_error("unsupported signature metadata flags");
-  storage->flags = metadata->flags;
-  storage->input = ConvertWireSignatureEntries(
+  storage->flags = metadata->flags & ~SCORPI_SHADER_BACKEND_REGISTER_LINKAGE;
+  const auto convert_entries = [backend_metadata](const ScorpiShaderSignatureEntry *entries,
+                                                uint32_t count) {
+    if (!backend_metadata)
+      return ConvertWireSignatureEntries(entries, count);
+    std::vector<D3D12DDIARG_SIGNATURE_ENTRY_0012> converted(count);
+    if (count)
+      std::memcpy(converted.data(), entries, count * sizeof(converted[0]));
+    return converted;
+  };
+  storage->input = convert_entries(
       SignaturePointer(data, signature_dump_size, metadata->input_offset,
                        metadata->input_count,
                        metadata->signature_entry_size),
       metadata->input_count);
-  storage->output = ConvertWireSignatureEntries(
+  storage->output = convert_entries(
       SignaturePointer(data, signature_dump_size, metadata->output_offset,
                        metadata->output_count,
                        metadata->signature_entry_size),
       metadata->output_count);
-  storage->patch = ConvertWireSignatureEntries(
+  storage->patch = convert_entries(
       SignaturePointer(data, signature_dump_size, metadata->patch_offset,
                        metadata->patch_count,
                        metadata->signature_entry_size),
