@@ -328,7 +328,13 @@ bool PrepareTessellationPatchBias(hlsl::DxilModule &dm,uint32_t space,std::strin
       for(auto *use:uses)use->set(adjusted);
     }
   }
-  if(dm.GetShaderModel()->IsHS())PrepareIsolineTopology(dm,space);
+  // These stages exchange captured data, not rasterizer system values.
+  // Match the capture VS's routing fields without losing their payload.
+  DemoteCaptureRouting(dm.GetInputSignature());
+  if(dm.GetShaderModel()->IsHS()) {
+    DemoteCaptureRouting(dm.GetOutputSignature());
+    PrepareIsolineTopology(dm,space);
+  }
   dm.CollectShaderFlagsForModule();return true;
 }
 
