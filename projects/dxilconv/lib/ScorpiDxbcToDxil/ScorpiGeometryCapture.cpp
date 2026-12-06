@@ -897,7 +897,7 @@ std::unique_ptr<llvm::Module> CreateGeometryCaptureModule(
     dm.SetActiveStreamMask(1);
   }
   bool positionOnlyCapture = capture && (tessellated || captureMode == SCORPI_GEOMETRY_CAPTURE_NO_RASTER);
-  if (capture) for (const auto &e : source.GetOutputSignature().GetElements())
+  if (capture && !passthrough) for (const auto &e : source.GetOutputSignature().GetElements())
     positionOnlyCapture |= e->GetKind() == DXIL::SemanticKind::RenderTargetArrayIndex ||
         e->GetKind() == DXIL::SemanticKind::ViewPortArrayIndex;
   auto copyElement = [&](DxilSignature &signature, const DxilSignatureElement &e) {
