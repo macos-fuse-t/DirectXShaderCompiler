@@ -16,6 +16,8 @@
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/IPO.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -2291,6 +2293,157 @@ static bool LowerExtendedIntegerArithmetic(DxilModule &dm) {
   return !calls.empty();
 }
 
+static bool LowerLargeDxbcTailCalls(DxilModule &dm) {
+  struct Helper {
+    size_t instructions = 0;
+    std::vector<CallInst *> calls;
+    std::array<size_t, 32> expanded{};
+  };
+  std::map<Function *, Helper> helpers;
+  for (auto &function : *dm.GetModule())
+    if (function.hasLocalLinkage() && !function.isDeclaration() &&
+        function.arg_empty() && function.getReturnType()->isVoidTy() &&
+        (function.getName().startswith("dx.fb.") ||
+         function.getName().startswith("dx.label.")))
+      helpers.emplace(&function, Helper{});
+  if (helpers.empty()) return false;
+  for (auto &item : helpers) {
+    for (auto &block : *item.first) for (auto &instruction : block) {
+      auto *call = dyn_cast<CallInst>(&instruction);
+      if (call && helpers.count(call->getCalledFunction())) item.second.calls.push_back(call);
+      else ++item.second.instructions;
+    }
+  }
+  // Bound prospective native inlining, not source size or recording capacity.
+  // Shared bodies keep large call trees linear instead of rejecting the shader.
+  constexpr size_t limit = 65536;
+  for (unsigned depth = 0; depth < 32; ++depth)
+    for (auto &item : helpers) {
+      size_t size = std::min(limit, item.second.instructions);
+      if (depth) for (auto *call : item.second.calls)
+        size = std::min(limit, size + helpers.at(call->getCalledFunction()).expanded[depth - 1]);
+      item.second.expanded[depth] = size;
+    }
+  auto isTail = [](CallInst *call) {
+    Instruction *next = call->getNextNode();
+    std::set<BasicBlock *> visited;
+    while (next) {
+      if (auto *ret = dyn_cast<ReturnInst>(next)) return !ret->getReturnValue();
+      auto *branch = dyn_cast<BranchInst>(next);
+      if (!branch || !branch->isUnconditional() || !visited.insert(branch->getSuccessor(0)).second)
+        return false;
+      next = &branch->getSuccessor(0)->front();
+    }
+    return false;
+  };
+  std::vector<CallInst *> roots;
+  for (auto &function : *dm.GetModule()) {
+    if (helpers.count(&function)) continue;
+    for (auto &block : function) for (auto &instruction : block) {
+      auto *call = dyn_cast<CallInst>(&instruction);
+      auto helper = helpers.find(call ? call->getCalledFunction() : nullptr);
+      if (helper != helpers.end() && helper->second.expanded[31] >= limit) roots.push_back(call);
+    }
+  }
+  bool changed = false;
+  for (auto *root : roots) {
+    std::set<Function *> reached;
+    std::vector<Function *> pending{root->getCalledFunction()};
+    bool eligible = true;
+    while (!pending.empty() && eligible) {
+      auto *function = pending.back(); pending.pop_back();
+      if (!reached.insert(function).second) continue;
+      for (auto &block : *function) for (auto &instruction : block)
+        if (auto *alloca = dyn_cast<AllocaInst>(&instruction))
+          if (!isa<ConstantInt>(alloca->getArraySize())) eligible = false;
+      for (auto *call : helpers.at(function).calls) {
+        if (!isTail(call)) { eligible = false; break; }
+        pending.push_back(call->getCalledFunction());
+      }
+    }
+    if (!eligible) continue;
+    auto *owner = root->getParent()->getParent();
+    auto *before = root->getParent();
+    auto *after = before->splitBasicBlock(root->getNextNode(), "dx.tail.continue");
+    std::map<std::pair<Function *, unsigned>, BasicBlock *> entries;
+    std::function<BasicBlock *(Function *, unsigned)> clone = [&](Function *function, unsigned depth) {
+      auto key = std::make_pair(function, depth);
+      auto found = entries.find(key);
+      if (found != entries.end()) return found->second;
+      ValueToValueMapTy values;
+      std::vector<BasicBlock *> blocks;
+      for (auto &block : *function) {
+        auto *copy = CloneBasicBlock(&block, values, ".tail", owner);
+        values[&block] = copy;
+        blocks.push_back(copy);
+      }
+      auto *entry = cast<BasicBlock>(values[&function->getEntryBlock()]);
+      entries.emplace(key, entry);
+      std::vector<CallInst *> calls;
+      for (auto *block : blocks) {
+        for (auto &instruction : *block)
+          RemapInstruction(&instruction, values, RF_NoModuleLevelChanges | RF_IgnoreMissingEntries);
+        for (auto &instruction : *block) {
+          if (auto *call = dyn_cast<CallInst>(&instruction))
+            if (helpers.count(call->getCalledFunction())) calls.push_back(call);
+        }
+      }
+      for (auto *block : blocks) {
+        for (auto it = block->begin(); it != block->end();) {
+          auto &instruction = *it++;
+          if (isa<AllocaInst>(instruction))
+            instruction.moveBefore(&*owner->getEntryBlock().getFirstInsertionPt());
+        }
+        if (auto *ret = dyn_cast<ReturnInst>(block->getTerminator())) {
+          IRBuilder<> builder(ret); builder.CreateBr(after); ret->eraseFromParent();
+        }
+      }
+      for (auto *call : calls) {
+        // DXBC ignores calls when its 32-entry return stack is full. Tail
+        // callers have no remaining work, so no runtime stack is necessary.
+        auto *target = depth ? clone(call->getCalledFunction(), depth - 1) : after;
+        auto *block = call->getParent();
+        while (&block->back() != call) block->back().eraseFromParent();
+        call->eraseFromParent();
+        IRBuilder<>(block).CreateBr(target);
+      }
+      return entry;
+    };
+    auto *entry = clone(root->getCalledFunction(), 31);
+    root->eraseFromParent();
+    before->getTerminator()->eraseFromParent();
+    IRBuilder<>(before).CreateBr(entry);
+    changed = true;
+  }
+  if (!changed) return false;
+  // Retain helpers still used by other entry points or smaller call graphs.
+  std::set<Function *> live;
+  std::vector<Function *> pending;
+  for (auto &function : *dm.GetModule()) {
+    if (helpers.count(&function)) continue;
+    for (auto &block : function) for (auto &instruction : block)
+      if (auto *call = dyn_cast<CallInst>(&instruction))
+        if (helpers.count(call->getCalledFunction())) pending.push_back(call->getCalledFunction());
+  }
+  while (!pending.empty()) {
+    auto *function = pending.back(); pending.pop_back();
+    if (!live.insert(function).second) continue;
+    for (auto *call : helpers.at(function).calls) pending.push_back(call->getCalledFunction());
+  }
+  for (auto &item : helpers) if (!live.count(item.first)) item.first->dropAllReferences();
+  for (auto &item : helpers) if (!live.count(item.first)) {
+    dm.RemoveFunction(item.first);
+    item.first->eraseFromParent();
+  }
+  legacy::PassManager cleanup;
+  cleanup.add(createGlobalOptimizerPass());
+  cleanup.add(createPromoteMemoryToRegisterPass());
+  cleanup.add(createInstructionCombiningPass());
+  cleanup.add(createCFGSimplificationPass());
+  cleanup.run(*dm.GetModule());
+  return true;
+}
+
 template <bool interface_helpers>
 static bool InlineDxbcSubroutines(DxilModule &dm) {
   std::vector<Function *> subroutines;
@@ -2420,11 +2573,13 @@ static bool OrderDxbcInterfaceHelpers(DxilModule &dm) {
 
 bool ScorpiInlineDxbcSubroutines(DxilModule &dm) {
   // Native conversion handles interface functions without flattening them.
-  return InlineDxbcSubroutines<false>(dm);
+  const bool sharedTailCalls = LowerLargeDxbcTailCalls(dm);
+  return InlineDxbcSubroutines<false>(dm) || sharedTailCalls;
 }
 
 bool ScorpiInlineDxbcCaptureSubroutines(DxilModule &dm) {
-  return InlineDxbcSubroutines<true>(dm);
+  const bool sharedTailCalls = LowerLargeDxbcTailCalls(dm);
+  return InlineDxbcSubroutines<true>(dm) || sharedTailCalls;
 }
 
 namespace {
