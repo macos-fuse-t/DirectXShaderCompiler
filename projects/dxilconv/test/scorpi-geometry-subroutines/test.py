@@ -125,6 +125,15 @@ with tempfile.TemporaryDirectory(prefix='scorpi-geometry-subroutines-') as name:
                     path.write_bytes(code)
                     ir = subprocess.check_output([str(build / 'bin/dxc'), '-dumpbin', str(path)], text=True)
                     assert 'call void @dx.fb.' in ir and 'define internal void @dx.fb.' in ir
+                    # MSC crashes on nested native calls if a helper definition
+                    # precedes its callee. Keep the calls, in dependency order.
+                    helpers = list(re.finditer(
+                        r'^define internal void @(dx\.fb\.\d+)\(\).*?^}', ir, re.M | re.S))
+                    assert len(helpers) == depth, (depth, len(helpers))
+                    positions = {m[1]: m.start() for m in helpers}
+                    for helper in helpers:
+                        for callee in re.findall(r'call void @(dx\.fb\.\d+)\(', helper.group()):
+                            assert positions[callee] < helper.start(), (helper[1], callee)
                     print('PASS native interfaces depth', depth, 'options', options)
             for mode in [1, 2, 3, 4]:
                 layout = (C.c_uint32 * 5)()

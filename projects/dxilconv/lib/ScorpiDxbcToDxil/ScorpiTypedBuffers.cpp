@@ -2373,6 +2373,51 @@ static bool InlineDxbcSubroutines(DxilModule &dm) {
   return inlinedSubroutines;
 }
 
+static bool OrderDxbcInterfaceHelpers(DxilModule &dm) {
+  std::vector<Function *> helpers, ordered;
+  std::map<Function *, unsigned> state;
+  for (auto &function : *dm.GetModule()) {
+    if (!function.hasLocalLinkage() || function.isDeclaration() ||
+        !function.getName().startswith("dx.fb.")) continue;
+    helpers.push_back(&function);
+    state.emplace(&function, 0);
+  }
+  if (helpers.size() < 2) return false;
+
+  // MSC's SCC ordering dereferences an unresolved callee when nested DXBC
+  // interface bodies precede their callees. Keep native calls and instructions;
+  // only serialize their definitions in dependency order.
+  std::vector<std::pair<Function *, bool>> pending;
+  for (auto *helper : helpers) {
+    pending.emplace_back(helper, false);
+    while (!pending.empty()) {
+      auto item = pending.back(); pending.pop_back();
+      auto &visit = state.at(item.first);
+      if (visit == 2) continue;
+      if (item.second) {
+        visit = 2;
+        ordered.push_back(item.first);
+        continue;
+      }
+      // Reordering cannot resolve a recursive component. Preserve that graph.
+      if (visit == 1) return false;
+      visit = 1;
+      pending.emplace_back(item.first, true);
+      for (auto &block : *item.first) for (auto &instruction : block) {
+        auto *call = dyn_cast<CallInst>(&instruction);
+        auto callee = state.find(call ? call->getCalledFunction() : nullptr);
+        if (callee != state.end() && callee->second != 2)
+          pending.emplace_back(callee->first, false);
+      }
+    }
+  }
+  if (ordered == helpers) return false;
+  auto &functions = dm.GetModule()->getFunctionList();
+  Module::iterator after(helpers.back()); ++after;
+  for (auto *function : ordered) functions.splice(after, functions, function);
+  return true;
+}
+
 bool ScorpiInlineDxbcSubroutines(DxilModule &dm) {
   // Native conversion handles interface functions without flattening them.
   return InlineDxbcSubroutines<false>(dm);
@@ -2918,6 +2963,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
     size_t count, uint32_t space, uint32_t selfOffset, uint32_t options,
     const ScorpiSamplingRequirement *policy, size_t policyCount) {
   const bool inlinedSubroutines = ScorpiInlineDxbcSubroutines(dm);
+  const bool orderedInterfaceHelpers = OrderDxbcInterfaceHelpers(dm);
   const bool inlinedHullAtomics = InlineHullAtomicPatchConstants(dm);
   const bool promotedStaticTemps = PromoteStaticIndexableTemps(dm);
   const bool foldedCountingLoops = FoldUnsignedCountingLoops(dm);
@@ -3140,7 +3186,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
       [&](CallInst *call){return cubeGradients.count(call)!=0;}),gradientBiasSamples.end());
   if (rawLoads.empty() && calls.empty() && samples.empty() && textureLoads.empty() && bufferLoads.empty() &&
       nullBufferAccesses.empty() && appendStores.empty() && textureSampleCounts.empty() &&
-      rootDimensions.empty() && pointCubeSamples.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return foldedCountingLoops || inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || loweredUnsignedDivision || loweredIsNormal || fixedTrig || loweredIntegerArithmetic;
+      rootDimensions.empty() && pointCubeSamples.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return orderedInterfaceHelpers || foldedCountingLoops || inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || loweredUnsignedDivision || loweredIsNormal || fixedTrig || loweredIntegerArithmetic;
   // Only statuses whose producers are replaced use our canonical 0/1 ABI.
   // Leave unrelated instructions' opaque statuses to the native converter.
   for(auto *check:feedbackChecks){
