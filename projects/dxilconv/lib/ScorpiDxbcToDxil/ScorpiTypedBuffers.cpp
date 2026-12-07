@@ -2805,12 +2805,122 @@ bool ScorpiHasTypedUavStores(DxilModule &dm) {
   return false;
 }
 
+// A zero-based unsigned unit counter exits at its bound, including UINT_MAX.
+// Fold only two-block loops containing those counters and an invariant bound.
+// Loops with observable work or any other recurrence keep their original IR.
+static bool FoldUnsignedCountingLoop(BasicBlock &header) {
+  auto *branch = dyn_cast<BranchInst>(header.getTerminator());
+  if (!branch || !branch->isConditional()) return false;
+  auto *compare = dyn_cast<ICmpInst>(branch->getCondition());
+  if (!compare || !compare->hasOneUse() ||
+      (compare->getPredicate() != ICmpInst::ICMP_UGE &&
+       compare->getPredicate() != ICmpInst::ICMP_ULT)) return false;
+  auto *induction = dyn_cast<PHINode>(compare->getOperand(0));
+  if (!induction || induction->getParent() != &header ||
+      !induction->getType()->isIntegerTy(32) || induction->getNumIncomingValues() != 2)
+    return false;
+  const bool exitsOnTrue = compare->getPredicate() == ICmpInst::ICMP_UGE;
+  auto *body = branch->getSuccessor(exitsOnTrue ? 1 : 0);
+  auto *exit = branch->getSuccessor(exitsOnTrue ? 0 : 1);
+  if (body == &header || exit == &header || body == exit ||
+      body->getSinglePredecessor() != &header) return false;
+  auto *backedge = dyn_cast<BranchInst>(body->getTerminator());
+  if (!backedge || !backedge->isUnconditional() || backedge->getSuccessor(0) != &header)
+    return false;
+  const int backIndex = induction->getBasicBlockIndex(body);
+  if (backIndex < 0) return false;
+  auto *preheader = induction->getIncomingBlock(1 - backIndex);
+  auto *entry = dyn_cast<BranchInst>(preheader->getTerminator());
+  if (preheader == &header || preheader == body || preheader == exit ||
+      !entry || !entry->isUnconditional() || entry->getSuccessor(0) != &header)
+    return false;
+  std::vector<PHINode *> counters;
+  std::set<Instruction *> steps;
+  for (auto &instruction : header) {
+    auto *phi = dyn_cast<PHINode>(&instruction);
+    if (!phi) continue;
+    if (!phi->getType()->isIntegerTy(32) || phi->getNumIncomingValues() != 2)
+      return false;
+    const int incoming = phi->getBasicBlockIndex(preheader);
+    if (incoming < 0 || phi->getIncomingBlock(1 - incoming) != body) return false;
+    auto *zero = dyn_cast<ConstantInt>(phi->getIncomingValue(incoming));
+    auto *step = dyn_cast<BinaryOperator>(phi->getIncomingValue(1 - incoming));
+    if (!zero || !zero->isZero() || !step || step->getParent() != body ||
+        step->getOpcode() != Instruction::Add) return false;
+    Value *amount = step->getOperand(0) == phi ? step->getOperand(1) :
+        step->getOperand(1) == phi ? step->getOperand(0) : nullptr;
+    auto *one = dyn_cast_or_null<ConstantInt>(amount);
+    if (!one || !one->isOne() || !step->hasOneUse()) return false;
+    counters.push_back(phi);
+    steps.insert(step);
+  }
+  if (counters.empty()) return false;
+  for (auto &instruction : *body)
+    if (&instruction != backedge && !steps.count(&instruction)) return false;
+  auto outside = [&](Value *value) {
+    auto *instruction = dyn_cast<Instruction>(value);
+    return !instruction || (instruction->getParent() != &header && instruction->getParent() != body);
+  };
+  Value *bound = compare->getOperand(1);
+  CallInst *load = nullptr;
+  ExtractValueInst *component = nullptr;
+  if (!outside(bound)) {
+    component = dyn_cast<ExtractValueInst>(bound);
+    if (!component || component->getParent() != &header) return false;
+    load = dyn_cast<CallInst>(component->getAggregateOperand());
+    if (!load || load->getParent() != &header || !load->hasOneUse() ||
+        Opcode(load) != OpCode::CBufferLoadLegacy) return false;
+    for (const auto &operand : load->arg_operands())
+      if (!outside(operand.get())) return false;
+  }
+  for (auto &instruction : header)
+    if (!isa<PHINode>(instruction) && &instruction != branch && &instruction != compare &&
+        &instruction != load && &instruction != component) return false;
+  if (load) {
+    auto *copy = load->clone();
+    copy->insertBefore(entry);
+    IRBuilder<> builder(entry);
+    bound = builder.CreateExtractValue(copy, component->getIndices());
+    component->replaceAllUsesWith(bound);
+  }
+  for (auto *counter : counters) counter->replaceAllUsesWith(bound);
+  for (auto &instruction : *exit) {
+    auto *phi = dyn_cast<PHINode>(&instruction);
+    if (!phi) break;
+    const int incoming = phi->getBasicBlockIndex(&header);
+    if (incoming >= 0) phi->setIncomingBlock(incoming, preheader);
+  }
+  entry->setSuccessor(0, exit);
+  body->dropAllReferences();
+  header.dropAllReferences();
+  body->eraseFromParent();
+  header.eraseFromParent();
+  return true;
+}
+
+static bool FoldUnsignedCountingLoops(DxilModule &dm) {
+  bool changed = false;
+  for (auto &function : *dm.GetModule()) {
+    bool again;
+    do {
+      again = false;
+      for (auto &block : function) {
+        if (!FoldUnsignedCountingLoop(block)) continue;
+        changed = again = true;
+        break;
+      }
+    } while (again);
+  }
+  return changed;
+}
+
 bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bindings,
     size_t count, uint32_t space, uint32_t selfOffset, uint32_t options,
     const ScorpiSamplingRequirement *policy, size_t policyCount) {
   const bool inlinedSubroutines = ScorpiInlineDxbcSubroutines(dm);
   const bool inlinedHullAtomics = InlineHullAtomicPatchConstants(dm);
   const bool promotedStaticTemps = PromoteStaticIndexableTemps(dm);
+  const bool foldedCountingLoops = FoldUnsignedCountingLoops(dm);
   const bool widenedMinimumPrecisionIO = WidenMinimumPrecisionIO(dm);
   const bool roundedMinimumPrecision = RoundMinimumPrecisionConversions(dm);
   const bool preservedHalfRounding = PreserveHalfRoundingInputs(dm);
@@ -3030,7 +3140,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
       [&](CallInst *call){return cubeGradients.count(call)!=0;}),gradientBiasSamples.end());
   if (rawLoads.empty() && calls.empty() && samples.empty() && textureLoads.empty() && bufferLoads.empty() &&
       nullBufferAccesses.empty() && appendStores.empty() && textureSampleCounts.empty() &&
-      rootDimensions.empty() && pointCubeSamples.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || loweredUnsignedDivision || loweredIsNormal || fixedTrig || loweredIntegerArithmetic;
+      rootDimensions.empty() && pointCubeSamples.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return foldedCountingLoops || inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || loweredUnsignedDivision || loweredIsNormal || fixedTrig || loweredIntegerArithmetic;
   // Only statuses whose producers are replaced use our canonical 0/1 ABI.
   // Leave unrelated instructions' opaque statuses to the native converter.
   for(auto *check:feedbackChecks){
