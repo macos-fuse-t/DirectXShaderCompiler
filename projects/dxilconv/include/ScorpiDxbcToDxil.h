@@ -384,11 +384,12 @@ SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiLowerGeometryPrimitiveId(const void *code, size_t size, void **binary,
     size_t *binary_size, char *error, size_t error_size);
 
-// Inspect mesh output signature rows without changing the input bytecode.
+// Report whether ScorpiUnrollMeshOutputLoops must rewrite a mesh shader.
 SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiInspectMeshOutputRows(const void *code, size_t size, int *required);
-// Fully unroll bounded mesh loops that dynamically index output signature rows.
-// No dispatch branches are added. Unchanged shaders return null output.
+// Fully unroll bounded mesh loops that dynamically index output signature rows,
+// and lower SV_CullDistance outputs to SV_CullPrimitive. Unchanged shaders
+// return null output.
 SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiUnrollMeshOutputLoops(const void *code, size_t size, void **binary,
     size_t *binary_size, char *error, size_t error_size);

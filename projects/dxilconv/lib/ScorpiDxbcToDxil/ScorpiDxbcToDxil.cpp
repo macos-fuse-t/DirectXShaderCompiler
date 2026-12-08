@@ -1568,6 +1568,151 @@ public:
   }
 };
 char MeshOutputUnroll::ID;
+
+bool HasMeshCullDistances(const hlsl::DxilModule &dm) {
+  if (!dm.GetShaderModel()->IsMS()) return false;
+  for (const auto &element : dm.GetOutputSignature().GetElements())
+    if (element->GetKind() == hlsl::DXIL::SemanticKind::CullDistance) return true;
+  return false;
+}
+
+// Metal mesh pipelines have no cull distances (MSC drops them). A primitive
+// is culled when one cull-distance component is negative at all of its
+// vertices: SV_CullPrimitive, computed once all outputs are final. Only mesh
+// shaders that write SV_CullDistance are rewritten.
+void LowerMeshCullDistances(hlsl::DxilModule &dm) {
+  using namespace llvm;
+  using hlsl::DXIL::OpCode;
+  struct CullElement { unsigned id, cols, first; };
+  std::vector<CullElement> culls;
+  unsigned components = 0;
+  for (const auto &element : dm.GetOutputSignature().GetElements()) {
+    if (element->GetKind() != hlsl::DXIL::SemanticKind::CullDistance) continue;
+    culls.push_back({element->GetID(), element->GetCols(), components});
+    components += element->GetRows() * element->GetCols();
+  }
+  if (culls.empty()) return;
+  if (components > 32) throw std::runtime_error("too many mesh cull distances");
+  Function *entry = dm.GetEntryFunction();
+  Module &module = *dm.GetModule();
+  LLVMContext &context = module.getContext();
+  Type *i32 = Type::getInt32Ty(context);
+  const unsigned vertices = dm.GetMaxOutputVertices(), primitives = dm.GetMaxOutputPrimitives();
+  const unsigned corners = dm.GetMeshOutputTopology() == hlsl::DXIL::MeshOutputTopology::Line ? 2 : 3;
+  const unsigned threads = dm.GetNumThreads(0) * dm.GetNumThreads(1) * dm.GetNumThreads(2);
+  if (!entry || !vertices || !primitives || !threads) throw std::runtime_error("invalid mesh cull shader");
+  // Each array has one trailing slot that absorbs out-of-range writes.
+  const auto shared = [&](unsigned count, const char *name) {
+    auto *type = ArrayType::get(i32, count + 1);
+    return new GlobalVariable(module, type, false, GlobalValue::InternalLinkage, UndefValue::get(type), name,
+        nullptr, GlobalVariable::NotThreadLocal, hlsl::DXIL::kTGSMAddrSpace);
+  };
+  auto *negative = shared(vertices, "scorpi.mesh.cull.negative");
+  auto *indices = shared(primitives * corners, "scorpi.mesh.cull.indices");
+  auto *count = shared(0, "scorpi.mesh.cull.count");
+  const auto slot = [&](IRBuilder<> &b, GlobalVariable *array, Value *index, unsigned size) {
+    auto *bounded = b.CreateSelect(b.CreateICmpULT(index, b.getInt32(size)), index, b.getInt32(size));
+    return b.CreateGEP(array, {b.getInt32(0), bounded});
+  };
+
+  auto &primitiveSignature = dm.GetPatchConstOrPrimSignature();
+  unsigned cullPrimitive = UINT_MAX;
+  for (const auto &element : primitiveSignature.GetElements())
+    if (element->GetKind() == hlsl::DXIL::SemanticKind::CullPrimitive) cullPrimitive = element->GetID();
+  GlobalVariable *applicationCull = nullptr;
+  if (cullPrimitive != UINT_MAX) {
+    applicationCull = shared(primitives, "scorpi.mesh.cull.application");
+  } else {
+    auto element = primitiveSignature.CreateElement();
+    element->Initialize("SV_CullPrimitive", hlsl::CompType::getI1(), hlsl::DXIL::InterpolationMode::Constant, 1, 1);
+    element->AppendSemanticIndex(0);
+    element->SetKind(hlsl::DXIL::SemanticKind::CullPrimitive);
+    element->SetUsageMask(1);
+    cullPrimitive = primitiveSignature.AppendElement(std::move(element));
+  }
+
+  std::vector<CallInst *> calls;
+  for (auto &block : *entry) for (auto &instruction : block)
+    if (auto *call = dyn_cast<CallInst>(&instruction))
+      if (hlsl::OP::IsDxilOpFuncCallInst(call)) calls.push_back(call);
+  for (auto *call : calls) {
+    const auto opcode = hlsl::OP::GetDxilOpFuncCallInst(call);
+    IRBuilder<> b(call);
+    if (opcode == OpCode::StoreVertexOutput) {
+      const auto id = cast<ConstantInt>(call->getArgOperand(1))->getZExtValue();
+      const auto found = std::find_if(culls.begin(), culls.end(), [&](const CullElement &e) { return e.id == id; });
+      if (found == culls.end()) continue;
+      Value *component = b.CreateAdd(b.CreateMul(call->getArgOperand(2), b.getInt32(found->cols)),
+          b.CreateZExt(call->getArgOperand(3), i32));
+      Value *bit = b.CreateShl(b.getInt32(1), b.CreateAdd(component, b.getInt32(found->first)));
+      Value *value = call->getArgOperand(4);
+      Value *below = value->getType()->isFloatingPointTy() ?
+          b.CreateFCmpOLT(value, ConstantFP::get(value->getType(), 0)) :
+          b.CreateICmpSLT(value, ConstantInt::get(value->getType(), 0));
+      Value *target = slot(b, negative, call->getArgOperand(5), vertices);
+      b.CreateAtomicRMW(AtomicRMWInst::And, target, b.CreateNot(bit), SequentiallyConsistent);
+      b.CreateAtomicRMW(AtomicRMWInst::Or, target, b.CreateSelect(below, bit, b.getInt32(0)), SequentiallyConsistent);
+    } else if (opcode == OpCode::EmitIndices) {
+      Value *primitive = call->getArgOperand(1);
+      Value *inRange = b.CreateICmpULT(primitive, b.getInt32(primitives));
+      for (unsigned corner = 0; corner < corners; ++corner) {
+        Value *index = b.CreateAdd(b.CreateMul(primitive, b.getInt32(corners)), b.getInt32(corner));
+        index = b.CreateSelect(inRange, index, b.getInt32(primitives * corners));
+        b.CreateStore(call->getArgOperand(2 + corner), b.CreateGEP(indices, {b.getInt32(0), index}));
+      }
+    } else if (opcode == OpCode::SetMeshOutputCounts) {
+      b.CreateStore(call->getArgOperand(2), b.CreateGEP(count, {b.getInt32(0), b.getInt32(0)}));
+    } else if (opcode == OpCode::StorePrimitiveOutput && applicationCull &&
+               cast<ConstantInt>(call->getArgOperand(1))->getZExtValue() == cullPrimitive) {
+      Value *value = call->getArgOperand(4);
+      value = value->getType() == i32 ? value : b.CreateZExtOrTrunc(value, i32);
+      b.CreateStore(value, slot(b, applicationCull, call->getArgOperand(5), primitives));
+      call->eraseFromParent();
+    }
+  }
+
+  // All outputs are final at exit: synchronize, then cull each primitive.
+  std::vector<ReturnInst *> returns;
+  for (auto &block : *entry) if (auto *ret = dyn_cast<ReturnInst>(block.getTerminator())) returns.push_back(ret);
+  auto *finish = BasicBlock::Create(context, "scorpi.mesh.cull", entry);
+  for (auto *ret : returns) { BranchInst::Create(finish, ret); ret->eraseFromParent(); }
+  auto *op = dm.GetOP();
+  IRBuilder<> b(finish);
+  b.CreateCall(op->GetOpFunc(OpCode::Barrier, Type::getVoidTy(context)),
+      {b.getInt32(unsigned(OpCode::Barrier)), b.getInt32(9)}); // SyncThreadGroup | TGSMFence
+  Value *thread = b.CreateCall(op->GetOpFunc(OpCode::FlattenedThreadIdInGroup, i32),
+      {b.getInt32(unsigned(OpCode::FlattenedThreadIdInGroup))});
+  Value *total = b.CreateLoad(b.CreateGEP(count, {b.getInt32(0), b.getInt32(0)}));
+  total = b.CreateSelect(b.CreateICmpULT(total, b.getInt32(primitives)), total, b.getInt32(primitives));
+  auto *header = BasicBlock::Create(context, "scorpi.mesh.cull.loop", entry);
+  auto *body = BasicBlock::Create(context, "scorpi.mesh.cull.body", entry);
+  auto *done = BasicBlock::Create(context, "scorpi.mesh.cull.done", entry);
+  b.CreateBr(header);
+  b.SetInsertPoint(header);
+  auto *primitive = b.CreatePHI(i32, 2);
+  primitive->addIncoming(thread, finish);
+  b.CreateCondBr(b.CreateICmpULT(primitive, total), body, done);
+  b.SetInsertPoint(body);
+  Value *culled = b.getInt32(~0u);
+  for (unsigned corner = 0; corner < corners; ++corner) {
+    Value *vertex = b.CreateLoad(b.CreateGEP(indices, {b.getInt32(0),
+        b.CreateAdd(b.CreateMul(primitive, b.getInt32(corners)), b.getInt32(corner))}));
+    culled = b.CreateAnd(culled, b.CreateLoad(slot(b, negative, vertex, vertices)));
+  }
+  culled = b.CreateZExt(b.CreateICmpNE(culled, b.getInt32(0)), i32);
+  if (applicationCull)
+    culled = b.CreateOr(culled, b.CreateZExt(b.CreateICmpNE(b.CreateLoad(
+        b.CreateGEP(applicationCull, {b.getInt32(0), primitive})), b.getInt32(0)), i32));
+  b.CreateCall(op->GetOpFunc(OpCode::StorePrimitiveOutput, i32),
+      {b.getInt32(unsigned(OpCode::StorePrimitiveOutput)), b.getInt32(cullPrimitive), b.getInt32(0),
+       b.getInt8(0), culled, primitive});
+  primitive->addIncoming(b.CreateAdd(primitive, b.getInt32(threads)), body);
+  b.CreateBr(header);
+  b.SetInsertPoint(done);
+  b.CreateRetVoid();
+  dm.GetSerializedViewIdState().clear();
+  dm.CollectShaderFlagsForModule();
+}
 }
 
 extern "C" int ScorpiInspectMeshOutputRows(const void *code, size_t size, int *required) {
@@ -1587,7 +1732,9 @@ extern "C" int ScorpiInspectMeshOutputRows(const void *code, size_t size, int *r
     if (!parsed) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
     auto *dm = hlsl::DxilModule::TryGetDxilModule(parsed.get().get());
     if (!dm) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
-    *required = dm->GetShaderModel()->IsMS() && HasDynamicMeshOutputs(*parsed.get());
+    // Mesh shaders need a rewrite for dynamic output rows or cull distances.
+    *required = dm->GetShaderModel()->IsMS() &&
+        (HasDynamicMeshOutputs(*parsed.get()) || HasMeshCullDistances(*dm));
     return SCORPI_DXBC_TO_DXIL_OK;
   } catch (...) { return SCORPI_DXBC_TO_DXIL_INVALID_SHADER; }
 }
@@ -2159,17 +2306,24 @@ extern "C" int ScorpiUnrollMeshOutputLoops(
     auto *dm = hlsl::DxilModule::TryGetDxilModule(parsed.get().get());
     if (!dm) throw std::runtime_error("missing mesh shader module");
     if (!dm->GetShaderModel()->IsMS()) return SCORPI_DXBC_TO_DXIL_OK;
-    if (!HasDynamicMeshOutputs(*parsed.get())) return SCORPI_DXBC_TO_DXIL_OK;
-    auto &registry = *llvm::PassRegistry::getPassRegistry();
-    llvm::initializeCore(registry);
-    llvm::initializeAnalysis(registry);
-    llvm::initializeTransformUtils(registry);
-    llvm::initializeScalarOpts(registry);
-    llvm::legacy::PassManager passes;
-    passes.add(new MeshOutputUnroll());
-    passes.run(*parsed.get());
-    if (HasDynamicMeshOutputs(*parsed.get())) throw std::runtime_error("mesh output row cannot be resolved at compile time");
-    if (llvm::verifyModule(*parsed.get())) throw std::runtime_error("invalid mesh output unroll IR");
+    const bool cullDistances = HasMeshCullDistances(*dm);
+    if (!HasDynamicMeshOutputs(*parsed.get()) && !cullDistances) return SCORPI_DXBC_TO_DXIL_OK;
+    if (HasDynamicMeshOutputs(*parsed.get())) {
+      auto &registry = *llvm::PassRegistry::getPassRegistry();
+      llvm::initializeCore(registry);
+      llvm::initializeAnalysis(registry);
+      llvm::initializeTransformUtils(registry);
+      llvm::initializeScalarOpts(registry);
+      llvm::legacy::PassManager passes;
+      passes.add(new MeshOutputUnroll());
+      passes.run(*parsed.get());
+      if (HasDynamicMeshOutputs(*parsed.get())) throw std::runtime_error("mesh output row cannot be resolved at compile time");
+    }
+    if (cullDistances) {
+      LowerMeshCullDistances(*dm);
+      hlsl::DxilModule::ClearDxilMetadata(*parsed.get()); dm->EmitDxilMetadata();
+    }
+    if (llvm::verifyModule(*parsed.get())) throw std::runtime_error("invalid mesh output rewrite IR");
     CComPtr<hlsl::AbstractMemoryStream> bitcode, output;
     IFT(hlsl::CreateMemoryStream(DxcGetThreadMallocNoRef(), &bitcode));
     IFT(hlsl::CreateMemoryStream(DxcGetThreadMallocNoRef(), &output));
