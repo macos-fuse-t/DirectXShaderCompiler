@@ -988,6 +988,21 @@ std::unique_ptr<Module> DxilLinkJob::LinkToLib(const ShaderModel *pSM) {
       return nullptr;
     }
 
+    // A library can declare the name an export is renamed to and call it,
+    // expecting another library to define it. The renamed definition is
+    // that function: bind the declaration's uses to it rather than letting
+    // the module uniquify the new name and leave the call unresolved.
+    auto claimName = [&](Function *Def, StringRef Name) {
+      Function *Existing = DM.GetModule()->getFunction(Name);
+      if (Existing && Existing != Def && Existing->isDeclaration() &&
+          Existing->getFunctionType() == Def->getFunctionType()) {
+        Existing->replaceAllUsesWith(Def);
+        DM.RemoveFunction(Existing);
+        Existing->eraseFromParent();
+      }
+      Def->setName(Name);
+    };
+
     // Rename the original, if necessary, then clone the rest
     for (auto &it : m_exportMap.GetFunctionRenames()) {
       Function *F = it.first;
@@ -1000,13 +1015,14 @@ std::unique_ptr<Module> DxilLinkJob::LinkToLib(const ShaderModel *pSM) {
 
       // Rename the original, if necessary, then clone the rest
       if (renames.find(F->getName()) == renames.end())
-        F->setName(*(itName++));
+        claimName(F, *(itName++));
 
       while (itName != renames.end()) {
         if (F->getName() != *itName) {
           Function *NewF = Function::Create(
               F->getFunctionType(), GlobalValue::LinkageTypes::ExternalLinkage,
-              *itName, DM.GetModule());
+              "", DM.GetModule());
+          claimName(NewF, *itName);
           ValueToValueMapTy vmap;
           CloneFunction(F, NewF, vmap, &DM.GetTypeSystem());
           // add DxilFunctionProps if entry
