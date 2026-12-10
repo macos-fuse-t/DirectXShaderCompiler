@@ -923,6 +923,13 @@ std::unique_ptr<Module> DxilLinkJob::LinkToLib(const ShaderModel *pSM) {
       DxilEntryProps &props = tmpDM.GetDxilEntryProps(F);
       std::unique_ptr<DxilEntryProps> pProps =
           llvm::make_unique<DxilEntryProps>(props);
+      // The copied props still name the library's patch constant function;
+      // point them at its clone in the linked module, as LinkToModule does.
+      DxilFunctionProps &newProps = pProps->props;
+      if (newProps.IsHS() && newProps.ShaderProps.HS.patchConstantFunc)
+        newProps.ShaderProps.HS.patchConstantFunc =
+            m_newFunctions[newProps.ShaderProps.HS.patchConstantFunc
+                               ->getName()];
       EntryPropMap[NewF] = std::move(pProps);
     }
   }
@@ -952,6 +959,17 @@ std::unique_ptr<Module> DxilLinkJob::LinkToLib(const ShaderModel *pSM) {
   RunPreparePass(*pM);
 
   if (!m_exportMap.empty()) {
+    // An exported hull shader keeps its patch constant function, as when
+    // compiling a library with exports.
+    for (Function &F : *pM) {
+      if (!F.isDeclaration() && DM.HasDxilFunctionProps(&F) &&
+          m_exportMap.IsExported(F.getName())) {
+        const DxilFunctionProps &props = DM.GetDxilFunctionProps(&F);
+        if (props.IsHS() && props.ShaderProps.HS.patchConstantFunc)
+          m_exportMap.RegisterExportedFunction(
+              props.ShaderProps.HS.patchConstantFunc);
+      }
+    }
     m_exportMap.BeginProcessing();
 
     DM.ClearDxilMetadata(*pM);
