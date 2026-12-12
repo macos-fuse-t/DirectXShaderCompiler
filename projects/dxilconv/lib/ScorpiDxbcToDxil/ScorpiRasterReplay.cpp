@@ -561,14 +561,19 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
   auto *f32 = Type::getFloatTy(ctx);
   IRBuilder<> b(&*entry->getEntryBlock().getFirstInsertionPt());
   std::vector<AllocaInst *> colorValues;
-  unsigned depthID = UINT32_MAX;
+  unsigned depthID = UINT32_MAX, stencilID = UINT32_MAX;
   auto *depthValue = depthReplay ? b.CreateAlloca(f32, nullptr, "replay.depth") : nullptr;
   if (depthValue) b.CreateStore(ConstantFP::get(f32, 0), depthValue);
+  auto *stencilValue = depthReplay ? b.CreateAlloca(i32, nullptr, "replay.stencil") : nullptr;
+  if (stencilValue) b.CreateStore(b.getInt32(0), stencilValue);
   if (colorReplay) {
     for (unsigned i = 0; i < 32; ++i)
       colorValues.push_back(b.CreateAlloca(i32, nullptr, "replay.color"));
     for (const auto &e : dm.GetOutputSignature().GetElements()) {
       if (depthReplay && e->IsAnyDepth()) depthID = e->GetID();
+      // Without depth replay there is no depth/stencil attachment (forced
+      // sample count), so the reference has nothing to affect.
+      else if (e->GetKind() == DXIL::SemanticKind::StencilRef) stencilID = depthReplay ? e->GetID() : UINT32_MAX;
       else if (e->GetKind() != DXIL::SemanticKind::Target && e->GetKind() != DXIL::SemanticKind::Coverage)
         return fail("color replay cannot export this system value");
     }
@@ -920,6 +925,10 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
           IRBuilder<> at(call);
           at.CreateStore(call->getArgOperand(4), depthValue);
         }
+        if (id->getZExtValue() == stencilID) {
+          IRBuilder<> at(call);
+          at.CreateStore(call->getArgOperand(4), stencilValue);
+        }
         for (const auto &e : dm.GetOutputSignature().GetElements())
           if (e->GetID() == id->getZExtValue() && e->GetKind() == DXIL::SemanticKind::Target) {
             if (row->getZExtValue() >= e->GetSemanticIndexVec().size() || column->getZExtValue() >= 4)
@@ -987,7 +996,7 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
         store(132, at.CreateBitCast(rasterDepth, i32), at.CreateBitCast(rasterDx, i32),
               at.CreateBitCast(rasterDy, i32), at.CreateBitCast(at.CreateLoad(depthValue), i32), 15);
       if (depthReplay)
-        store(148, renderLayer, viewportIndex, UndefValue::get(i32), UndefValue::get(i32), 3);
+        store(148, renderLayer, viewportIndex, at.CreateLoad(stencilValue), UndefValue::get(i32), 7);
       store(0, finalCoverage, UndefValue::get(i32), UndefValue::get(i32), UndefValue::get(i32), 1);
     }
   } else if (!attachments && earlyDepth) {
@@ -1054,6 +1063,7 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
   if (alpha) PromoteMemToReg({alpha}, dominators);
   if (!colorValues.empty()) PromoteMemToReg(colorValues, dominators);
   if (depthValue) PromoteMemToReg({depthValue}, dominators);
+  if (stencilValue) PromoteMemToReg({stencilValue}, dominators);
   dm.CollectShaderFlagsForModule();
   // DXIL rejects declarations left behind after replacing an intrinsic.
   for (auto it = module->begin(); it != module->end();) {

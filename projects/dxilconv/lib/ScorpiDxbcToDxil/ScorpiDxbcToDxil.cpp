@@ -1627,8 +1627,10 @@ extern "C" int ScorpiInspectDepthRequirements(const void *code, size_t size, uin
     if (!dm || !dm->GetShaderModel()->IsPS()) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
     if (dm->m_ShaderFlags.GetForceEarlyDepthStencil()) *requirements |= SCORPI_DEPTH_EARLY;
     if (ScorpiHasTypedUavStores(*dm)) *requirements |= SCORPI_DEPTH_TEXTURE_STORES;
-    for (const auto &e : dm->GetOutputSignature().GetElements())
+    for (const auto &e : dm->GetOutputSignature().GetElements()) {
       if (e->IsAnyDepth()) *requirements |= SCORPI_DEPTH_OUTPUT;
+      if (e->GetKind() == DXIL::SemanticKind::StencilRef) *requirements |= SCORPI_STENCIL_OUTPUT;
+    }
     for (const auto &e : dm->GetInputSignature().GetElements())
       if (e->GetInterpolationMode()->IsAnySample()) *requirements |= SCORPI_DEPTH_SAMPLE_FREQUENCY;
     for (const auto &f : *parsed.get()) for (const auto &block : f) for (const auto &i : block)
@@ -3030,16 +3032,20 @@ static bool RemoveIgnoredEarlyDepthOutputs(hlsl::DxilModule &dm) {
   using namespace llvm;
   if (!dm.GetShaderModel()->IsPS() || !dm.m_ShaderFlags.GetForceEarlyDepthStencil()) return false;
   auto &signature = dm.GetOutputSignature();
+  const auto ignored = [](const DxilSignatureElement &element) {
+    return element.IsAnyDepth() || element.GetKind() == DXIL::SemanticKind::StencilRef;
+  };
   if (std::none_of(signature.GetElements().begin(), signature.GetElements().end(),
-      [](const std::unique_ptr<DxilSignatureElement> &element) { return element->IsAnyDepth(); })) return false;
+      [&](const std::unique_ptr<DxilSignatureElement> &element) { return ignored(*element); })) return false;
   // D3D11.3 16.12.1: forced early tests also perform the depth write before
-  // the PS. Shader depth exports are ignored, including conservative depth.
-  // Metal would otherwise apply the exported depth again after shader effects.
+  // the PS. Shader depth exports are ignored, including conservative depth,
+  // and so is the stencil reference the early test has already used.
+  // Metal would otherwise apply the exported values again after shader effects.
   DxilSignature original(signature);
   signature.ClearElements();
   std::vector<unsigned> remap(original.GetElements().size(), UINT_MAX);
   for (const auto &element : original.GetElements()) {
-    if (element->IsAnyDepth()) continue;
+    if (ignored(*element)) continue;
     auto copy = signature.CreateElement();
     copy->Initialize(element->GetName(), element->GetCompType(), *element->GetInterpolationMode(),
         element->GetRows(), element->GetCols(), element->GetStartRow(), element->GetStartCol(),
