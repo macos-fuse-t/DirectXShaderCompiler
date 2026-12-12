@@ -644,6 +644,186 @@ extern "C" int ScorpiStripShaderDebugInfo(const void *code, size_t size,
   }
 }
 
+extern "C" int ScorpiLowerViewId(const void *code, size_t size, uint32_t view_id,
+    void **binary, size_t *binary_size, char *error, size_t error_size) {
+  SetError(error, error_size, "");
+  if (!binary || !binary_size || view_id >= 4) return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
+  *binary = nullptr; *binary_size = 0;
+  try {
+    using namespace llvm;
+    using namespace hlsl;
+    DxcMallocScope malloc_scope;
+    auto normalized = ConvertToDxilBinary(code, size, nullptr, 0);
+    auto *container = reinterpret_cast<const DxilContainerHeader *>(normalized.data());
+    if (!IsValidDxilContainer(container, normalized.size()))
+      throw std::runtime_error("invalid view-ID shader container");
+    // SFI0 records SV_ViewID use; skip the bitcode parse for every other shader.
+    if (const auto *features = GetDxilPartByType(container, DFCC_FeatureInfo))
+      if (features->PartSize >= sizeof(DxilShaderFeatureInfo) &&
+          !(reinterpret_cast<const DxilShaderFeatureInfo *>(GetDxilPartData(features))->FeatureFlags &
+              DXIL::ShaderFeatureInfo_ViewID))
+        return SCORPI_DXBC_TO_DXIL_OK;
+    auto *program = GetDxilProgramHeader(container, DFCC_DXIL);
+    if (!program) throw std::runtime_error("missing view-ID DXIL program");
+    LLVMContext context;
+    auto source = MemoryBuffer::getMemBuffer(StringRef(GetDxilBitcodeData(program),
+        GetDxilBitcodeSize(program)), "view-id", false);
+    auto parsed = parseBitcodeFile(source->getMemBufferRef(), context);
+    if (!parsed) throw std::runtime_error("invalid view-ID DXIL bitcode");
+    auto *dm = DxilModule::TryGetDxilModule(parsed.get().get());
+    if (!dm) throw std::runtime_error("missing view-ID DXIL module");
+    std::vector<Function *> declarations;
+    for (auto &f : *parsed.get())
+      if (f.isDeclaration() && f.getName().startswith("dx.op.viewID")) declarations.push_back(&f);
+    if (declarations.empty()) return SCORPI_DXBC_TO_DXIL_OK;
+    for (auto *f : declarations) {
+      for (auto it = f->user_begin(); it != f->user_end();) {
+        auto *call = dyn_cast<CallInst>(*it++);
+        if (!call || call->getType() != Type::getInt32Ty(context))
+          throw std::runtime_error("unexpected SV_ViewID use");
+        call->replaceAllUsesWith(ConstantInt::get(call->getType(), view_id));
+        call->eraseFromParent();
+      }
+      f->eraseFromParent();
+    }
+    if (verifyModule(*parsed.get())) throw std::runtime_error("invalid view-ID lowering IR");
+    // The shader no longer reads SV_ViewID: drop the flag and the per-view
+    // output dependency tables that only describe that input.
+    dm->m_ShaderFlags.SetViewID(false);
+    dm->GetSerializedViewIdState().clear();
+    DxilModule::ClearDxilMetadata(*parsed.get()); dm->EmitDxilMetadata();
+    CComPtr<AbstractMemoryStream> bitcode, output;
+    IFT(CreateMemoryStream(DxcGetThreadMallocNoRef(), &bitcode));
+    IFT(CreateMemoryStream(DxcGetThreadMallocNoRef(), &output));
+    { raw_stream_ostream stream(bitcode.p); WriteBitcodeToFile(parsed.get().get(), stream); }
+    SerializeDxilContainerForModule(dm, bitcode, nullptr, output, StringRef(), SerializeDxilFlags::None);
+    auto *result = std::malloc(output->GetPtrSize());
+    if (!result) throw std::runtime_error("view-ID output allocation failed");
+    std::memcpy(result, output->GetPtr(), output->GetPtrSize());
+    auto *header = static_cast<DxilContainerHeader *>(result);
+    constexpr uint32_t hashOffset = uint32_t(offsetof(DxilContainerHeader, Version));
+    ComputeHashRetail(static_cast<const uint8_t *>(result) + hashOffset,
+        header->ContainerSizeInBytes - hashOffset, header->Hash.Digest);
+    *binary = result; *binary_size = output->GetPtrSize();
+    return SCORPI_DXBC_TO_DXIL_OK;
+  } catch (const std::exception &exception) {
+    SetError(error, error_size, exception.what()); return SCORPI_DXBC_TO_DXIL_CONVERSION_FAILED;
+  } catch (...) {
+    SetError(error, error_size, "unexpected view-ID lowering failure"); return SCORPI_DXBC_TO_DXIL_INTERNAL_ERROR;
+  }
+}
+
+extern "C" int ScorpiApplyViewInstanceLocation(const void *code, size_t size,
+    uint32_t render_target_array_index, uint32_t viewport_array_index,
+    void **binary, size_t *binary_size, char *error, size_t error_size) {
+  SetError(error, error_size, "");
+  if (!binary || !binary_size || viewport_array_index >= 16 || render_target_array_index >= 2048)
+    return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
+  *binary = nullptr; *binary_size = 0;
+  if (!render_target_array_index && !viewport_array_index) return SCORPI_DXBC_TO_DXIL_OK;
+  try {
+    using namespace llvm;
+    using namespace hlsl;
+    DxcMallocScope malloc_scope;
+    auto normalized = ConvertToDxilBinary(code, size, nullptr, 0);
+    auto *container = reinterpret_cast<const DxilContainerHeader *>(normalized.data());
+    if (!IsValidDxilContainer(container, normalized.size()))
+      throw std::runtime_error("invalid view-instance shader container");
+    auto *program = GetDxilProgramHeader(container, DFCC_DXIL);
+    if (!program) throw std::runtime_error("missing view-instance DXIL program");
+    LLVMContext context;
+    auto source = MemoryBuffer::getMemBuffer(StringRef(GetDxilBitcodeData(program),
+        GetDxilBitcodeSize(program)), "view-instance", false);
+    auto parsed = parseBitcodeFile(source->getMemBufferRef(), context);
+    if (!parsed) throw std::runtime_error("invalid view-instance DXIL bitcode");
+    auto *dm = DxilModule::TryGetDxilModule(parsed.get().get());
+    if (!dm) throw std::runtime_error("missing view-instance DXIL module");
+    const auto *model = dm->GetShaderModel();
+    if (!model->IsVS() && !model->IsDS() && !model->IsGS())
+      throw std::runtime_error("view-instance locations require a vertex, domain or geometry shader");
+    Function *entry = dm->GetEntryFunction();
+    if (!entry) throw std::runtime_error("missing view-instance entry point");
+    Type *i32 = Type::getInt32Ty(context);
+    auto *store = dm->GetOP()->GetOpFunc(DXIL::OpCode::StoreOutput, i32);
+    auto &signature = dm->GetOutputSignature();
+    // Stores of new outputs precede every vertex emission (GS) or return.
+    std::vector<Instruction *> points;
+    for (auto &block : *entry) for (auto &inst : block) {
+      if (isa<ReturnInst>(inst) && !model->IsGS()) points.push_back(&inst);
+      if (auto *call = dyn_cast<CallInst>(&inst)) {
+        auto *op = call->getNumArgOperands() ? dyn_cast<ConstantInt>(call->getArgOperand(0)) : nullptr;
+        if (model->IsGS() && op && call->getCalledFunction() &&
+            call->getCalledFunction()->getName().startswith("dx.op.") &&
+            (op->getZExtValue() == unsigned(DXIL::OpCode::EmitStream) ||
+             op->getZExtValue() == unsigned(DXIL::OpCode::EmitThenCutStream))) points.push_back(call);
+      }
+    }
+    const struct { DXIL::SemanticKind kind; const char *name; uint32_t value; } locations[] = {
+      {DXIL::SemanticKind::RenderTargetArrayIndex, "SV_RenderTargetArrayIndex", render_target_array_index},
+      {DXIL::SemanticKind::ViewPortArrayIndex, "SV_ViewportArrayIndex", viewport_array_index},
+    };
+    for (const auto &location : locations) {
+      if (!location.value) continue;
+      const DxilSignatureElement *existing = nullptr;
+      for (const auto &e : signature.GetElements()) if (e->GetKind() == location.kind) existing = e.get();
+      if (existing) {
+        // The location offsets the shader's own index (32-bit wrapping add).
+        for (auto &block : *entry) for (auto &inst : block) {
+          auto *call = dyn_cast<CallInst>(&inst);
+          auto *op = call && call->getNumArgOperands() ? dyn_cast<ConstantInt>(call->getArgOperand(0)) : nullptr;
+          auto *id = op && op->getZExtValue() == unsigned(DXIL::OpCode::StoreOutput) ?
+              dyn_cast<ConstantInt>(call->getArgOperand(1)) : nullptr;
+          if (!id || id->getZExtValue() != existing->GetID()) continue;
+          if (!call->getArgOperand(4)->getType()->isIntegerTy(32))
+            throw std::runtime_error("unexpected view-instance index type");
+          IRBuilder<> at(call);
+          call->setArgOperand(4, at.CreateAdd(call->getArgOperand(4), at.getInt32(location.value)));
+        }
+        continue;
+      }
+      unsigned row = 0;
+      for (const auto &e : signature.GetElements())
+        if (e->GetStartRow() >= 0) row = std::max(row, unsigned(e->GetStartRow()) + e->GetRows());
+      if (row >= 32) throw std::runtime_error("no output row for view-instance location");
+      auto element = signature.CreateElement();
+      element->Initialize(location.name, CompType::getU32(),
+          InterpolationMode(InterpolationMode::Kind::Constant), 1, 1, int(row), 0,
+          DxilSignatureElement::kUndefinedID, std::vector<unsigned>{0});
+      element->SetKind(location.kind);
+      element->SetUsageMask(1);
+      if (model->IsGS()) element->SetOutputStream(0);
+      const unsigned id = signature.AppendElement(std::move(element));
+      for (auto *point : points) {
+        IRBuilder<> at(point);
+        at.CreateCall(store, {at.getInt32(unsigned(DXIL::OpCode::StoreOutput)), at.getInt32(id),
+            at.getInt32(0), at.getInt8(0), at.getInt32(location.value)});
+      }
+    }
+    if (!model->IsGS()) dm->m_ShaderFlags.SetViewportAndRTArrayIndex(true);
+    if (verifyModule(*parsed.get())) throw std::runtime_error("invalid view-instance location IR");
+    dm->GetSerializedViewIdState().clear();
+    DxilModule::ClearDxilMetadata(*parsed.get()); dm->EmitDxilMetadata();
+    CComPtr<AbstractMemoryStream> bitcode, output;
+    IFT(CreateMemoryStream(DxcGetThreadMallocNoRef(), &bitcode));
+    IFT(CreateMemoryStream(DxcGetThreadMallocNoRef(), &output));
+    { raw_stream_ostream stream(bitcode.p); WriteBitcodeToFile(parsed.get().get(), stream); }
+    SerializeDxilContainerForModule(dm, bitcode, nullptr, output, StringRef(), SerializeDxilFlags::None);
+    auto *result = std::malloc(output->GetPtrSize());
+    if (!result) throw std::runtime_error("view-instance output allocation failed");
+    std::memcpy(result, output->GetPtr(), output->GetPtrSize());
+    auto *header = static_cast<DxilContainerHeader *>(result);
+    constexpr uint32_t hashOffset = uint32_t(offsetof(DxilContainerHeader, Version));
+    ComputeHashRetail(static_cast<const uint8_t *>(result) + hashOffset,
+        header->ContainerSizeInBytes - hashOffset, header->Hash.Digest);
+    *binary = result; *binary_size = output->GetPtrSize();
+    return SCORPI_DXBC_TO_DXIL_OK;
+  } catch (const std::exception &exception) {
+    SetError(error, error_size, exception.what()); return SCORPI_DXBC_TO_DXIL_CONVERSION_FAILED;
+  } catch (...) {
+    SetError(error, error_size, "unexpected view-instance location failure"); return SCORPI_DXBC_TO_DXIL_INTERNAL_ERROR;
+  }
+}
+
 extern "C" int ScorpiCreateSignedRenderTargetShader(const void *code, size_t size,
     uint32_t signed_targets, void **binary, size_t *binary_size,
     char *error, size_t error_size) {

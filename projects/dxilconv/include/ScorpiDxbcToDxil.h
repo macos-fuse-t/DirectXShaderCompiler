@@ -384,6 +384,25 @@ SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiLowerGeometryPrimitiveId(const void *code, size_t size, void **binary,
     size_t *binary_size, char *error, size_t error_size);
 
+// Replace SV_ViewID (dx.op.viewID) with a constant view index. Metal Shader
+// Converter has no view-instancing input; a pipeline without view instancing
+// defines SV_ViewID as 0. Shaders that do not read it are left unchanged and
+// *binary stays null.
+SCORPI_DXBC_TO_DXIL_EXPORT int
+ScorpiLowerViewId(const void *code, size_t size, uint32_t view_id,
+    void **binary, size_t *binary_size, char *error, size_t error_size);
+
+// Apply a D3D12 view-instance location in the last stage before the
+// rasterizer (vertex, domain or geometry shader): the location's render
+// target array index and viewport array index are added to the shader's
+// SV_RenderTargetArrayIndex / SV_ViewportArrayIndex outputs, which are created
+// with the location value when the shader does not write them. A zero
+// location leaves the shader unchanged and *binary null.
+SCORPI_DXBC_TO_DXIL_EXPORT int
+ScorpiApplyViewInstanceLocation(const void *code, size_t size,
+    uint32_t render_target_array_index, uint32_t viewport_array_index,
+    void **binary, size_t *binary_size, char *error, size_t error_size);
+
 // Report whether ScorpiUnrollMeshOutputLoops must rewrite a mesh shader.
 SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiInspectMeshOutputRows(const void *code, size_t size, int *required);
