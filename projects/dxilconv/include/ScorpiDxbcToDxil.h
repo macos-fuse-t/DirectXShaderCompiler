@@ -229,7 +229,9 @@ typedef struct ScorpiRasterReplayParameters {
   int32_t origin_x, origin_y;
   uint32_t primitive_id, reserved;
   // Offsets within the original draw when capture/replay splits its work.
-  uint32_t vertex_bias, instance_bias, visibility_enabled, reserved_draw;
+  // A split draw's start vertex is the original plus vertex_bias; its start
+  // instance is the original plus start_instance_bias (modulo 2^32).
+  uint32_t vertex_bias, instance_bias, visibility_enabled, start_instance_bias;
 } ScorpiRasterReplayParameters;
 
 SCORPI_DXBC_TO_DXIL_EXPORT int

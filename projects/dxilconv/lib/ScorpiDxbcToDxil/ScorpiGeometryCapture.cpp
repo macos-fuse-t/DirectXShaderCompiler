@@ -437,12 +437,21 @@ bool PrepareRasterReplayDrawIds(hlsl::DxilModule &dm, uint32_t space,
   using namespace hlsl;
   const bool pixel = dm.GetShaderModel()->IsPS();
   if (!pixel && !dm.GetShaderModel()->IsVS()) { error = "draw ID adjustment requires a vertex or pixel shader"; return false; }
-  std::vector<std::pair<CallInst *, unsigned>> loads;
+  // A split draw shifts its IDs down and its start locations up: IDs add the
+  // bias back and start locations subtract it.
+  struct Load { CallInst *call; unsigned bias; bool subtract; };
+  std::vector<Load> loads;
   for (auto &block : *dm.GetEntryFunction()) for (auto &instruction : block) {
     auto *call = dyn_cast<CallInst>(&instruction);
     if (!call || !call->getCalledFunction()) continue;
     if (pixel && call->getCalledFunction()->getName().startswith("dx.op.primitiveID")) {
-      loads.emplace_back(call, 0); continue;
+      loads.push_back({call, 0, false}); continue;
+    }
+    if (!pixel && OP::IsDxilOpFuncCallInst(call, OpCode::StartVertexLocation)) {
+      loads.push_back({call, 0, true}); continue;
+    }
+    if (!pixel && OP::IsDxilOpFuncCallInst(call, OpCode::StartInstanceLocation)) {
+      loads.push_back({call, 2, true}); continue;
     }
     if (!call->getCalledFunction()->getName().startswith("dx.op.loadInput.")) continue;
     auto *id = dyn_cast<ConstantInt>(call->getArgOperand(1));
@@ -450,7 +459,7 @@ bool PrepareRasterReplayDrawIds(hlsl::DxilModule &dm, uint32_t space,
     const auto kind = dm.GetInputSignature().GetElements()[id->getZExtValue()]->GetKind();
     if (pixel ? kind == DXIL::SemanticKind::PrimitiveID :
         kind == DXIL::SemanticKind::VertexID || kind == DXIL::SemanticKind::InstanceID)
-      loads.emplace_back(call, pixel || kind == DXIL::SemanticKind::VertexID ? 0 : 1);
+      loads.push_back({call, pixel || kind == DXIL::SemanticKind::VertexID ? 0u : 1u, false});
   }
   if (loads.empty()) return true;
   for (const auto &cb : dm.GetCBuffers()) if (cb->GetSpaceID() == space && cb->GetLowerBound() == 0) {
@@ -481,14 +490,16 @@ bool PrepareRasterReplayDrawIds(hlsl::DxilModule &dm, uint32_t space,
   } else handle = op(OpCode::CreateHandle, b.getVoidTy(),
       {b.getInt8(unsigned(resource.GetClass())), b.getInt32(id), b.getInt32(0), b.getFalse()});
   auto *params = op(OpCode::CBufferLoadLegacy, i32, {handle, b.getInt32(pixel ? 1 : 2)});
-  Value *biases[] = {b.CreateExtractValue(params, pixel ? 2 : 0), b.CreateExtractValue(params, 1)};
+  Value *biases[] = {b.CreateExtractValue(params, pixel ? 2 : 0), b.CreateExtractValue(params, 1),
+                     b.CreateExtractValue(params, 3)};
   for (const auto &load : loads) {
-    // Save the uses before constructing the add, so the new add keeps its
+    // Save the uses before constructing the adjustment, so it keeps its
     // reference to the original system value rather than becoming recursive.
     SmallVector<Use *, 8> uses;
-    for (auto &use : load.first->uses()) uses.push_back(&use);
-    b.SetInsertPoint(load.first->getNextNode());
-    auto *adjusted = b.CreateAdd(load.first, biases[load.second]);
+    for (auto &use : load.call->uses()) uses.push_back(&use);
+    b.SetInsertPoint(load.call->getNextNode());
+    auto *adjusted = load.subtract ? b.CreateSub(load.call, biases[load.bias])
+                                   : b.CreateAdd(load.call, biases[load.bias]);
     for (auto *use : uses) use->set(adjusted);
   }
   dm.CollectShaderFlagsForModule();
