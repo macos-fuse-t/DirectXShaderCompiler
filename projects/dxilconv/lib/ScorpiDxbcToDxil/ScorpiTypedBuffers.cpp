@@ -529,11 +529,15 @@ public:
     count->eraseFromParent();
   }
 
-  void Rewrite(CallInst *call, bool mayBeRGB32, bool extendedPrefix, bool nativeAddressing) {
+  void Rewrite(CallInst *call, bool mayBeRGB32, bool extendedPrefix, bool nativeAddressing,
+      bool viewRelative) {
     auto *handle = call->getArgOperand(1);
     auto *word = Word(handle, 5);
     IRBuilder<> b(call);
     Value *prefix = b.CreateAnd(word, b.getInt32(255), "scorpi.view.prefix");
+    // A view-relative converter already removes the 8-bit descriptor prefix
+    // from GetDimensions. Restore the texture-buffer width the bounds use.
+    Value *nativePrefix = viewRelative ? prefix : b.getInt32(0);
     Value *scale = b.getInt32(1), *extra = b.getInt32(0);
     if (mayBeRGB32) scale = b.CreateSelect(b.CreateICmpNE(b.CreateAnd(word,b.getInt32(1u<<30)),b.getInt32(0)),b.getInt32(3),b.getInt32(1));
     if (extendedPrefix) {
@@ -544,9 +548,9 @@ public:
     if (Opcode(call) == OpCode::GetDimensions) {
       b.SetInsertPoint(call->getNextNode());
       auto *width = cast<Instruction>(b.CreateExtractValue(call, 0));
-      // RGB32 is represented by three scalar texture-buffer texels. The
-      // private native addressing switch does not fix GetDimensions.
-      Value *length = b.CreateSub(width, prefix);
+      // RGB32 is represented by three scalar texture-buffer texels. Older
+      // converters return the full texture width, including the prefix.
+      Value *length = b.CreateSub(b.CreateAdd(width, nativePrefix), prefix);
       if (mayBeRGB32) {
         length = b.CreateUDiv(length, scale);
       }
@@ -558,12 +562,39 @@ public:
     unsigned indexOperand = Opcode(call) == OpCode::AtomicBinOp ? 3 : 2;
     auto *index = call->getArgOperand(indexOperand);
     auto *dimensions = Call(b, OpCode::GetDimensions, b.getInt32Ty(), {handle, b.getInt32(0)});
-    auto *length = b.CreateUDiv(b.CreateSub(b.CreateExtractValue(dimensions, 0), prefix),scale);
+    auto *width = b.CreateAdd(b.CreateExtractValue(dimensions, 0), nativePrefix);
+    auto *length = b.CreateUDiv(b.CreateSub(width, prefix),scale);
     auto *valid = b.CreateICmpULT(index, length);
     // Only a reachable extended sparse prefix adds this small index fixup.
     // Ordinary accesses and native loads/stores/atomics retain their bodies.
-    auto *bounded = b.CreateSelect(valid, index, length);
-    call->setArgOperand(indexOperand, b.CreateAdd(bounded, nativeAddressing ? extra : prefix));
+    Value *bounded = b.CreateSelect(valid, index, length);
+    Value *offset = nativeAddressing ? extra : prefix;
+    if (viewRelative && mayBeRGB32) {
+      // A view-relative converter loads RGB32 from the descriptor GPU address,
+      // which is the view start: no prefix applies and no texture bounds the
+      // load. Read element 0 instead and return the zeros D3D requires.
+      auto *rgb32 = b.CreateICmpEQ(scale, b.getInt32(3));
+      offset = b.CreateSelect(rgb32, b.getInt32(0), offset);
+      bounded = b.CreateSelect(b.CreateAnd(rgb32, b.CreateNot(valid)), b.getInt32(0), bounded);
+      if (Opcode(call) == OpCode::BufferLoad) ZeroInvalidLoad(call, b.CreateOr(valid, b.CreateNot(rgb32)));
+    }
+    call->setArgOperand(indexOperand, b.CreateAdd(bounded, offset));
+  }
+
+  // Replaces the loaded value components with zero where keep is false. The
+  // status component remains the native residency result.
+  static void ZeroInvalidLoad(CallInst *call, Value *keep) {
+    std::vector<ExtractValueInst *> values;
+    for (auto *user : call->users())
+      if (auto *extract = dyn_cast<ExtractValueInst>(user))
+        if (extract->getNumIndices() == 1 && *extract->idx_begin() < 4) values.push_back(extract);
+    for (auto *extract : values) {
+      IRBuilder<> b(extract->getNextNode());
+      auto *zero = Constant::getNullValue(extract->getType());
+      auto *selected = cast<Instruction>(b.CreateSelect(keep, extract, zero));
+      extract->replaceAllUsesWith(selected);
+      selected->setOperand(1, extract);
+    }
   }
 
   Value *TextureResident(IRBuilder<> &b,Value *texture,Value *mip,Value *x,Value *y,Value *slice) {
@@ -3404,7 +3435,9 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
          (requirements(call->getArgOperand(1)) & SCORPI_SAMPLING_TYPED_RGB32)),
         (options & SCORPI_SHADER_BINDING_POLICY) &&
             (requirements(call->getArgOperand(1)) & SCORPI_SAMPLING_TYPED_EXTENDED_PREFIX),
-        options & SCORPI_SHADER_TYPED_DIMENSIONS_ONLY);
+        options & SCORPI_SHADER_TYPED_DIMENSIONS_ONLY,
+        (options & SCORPI_SHADER_TYPED_DIMENSIONS_ONLY) &&
+            (options & SCORPI_SHADER_NATIVE_VIEW_RELATIVE_TYPED_BUFFERS));
     for (auto *call : textureLoads) lowering.RewriteTextureLoad(call);
     for (auto &sample : samples) lowering.RewriteSample(sample.first,sample.second);
     for (auto &sample : pointCubeSamples) lowering.RewriteCubePointSample(sample.first, sample.second);

@@ -644,6 +644,10 @@ ScorpiLowerTextureLayouts(const void *code, size_t size, int split_msaa8,
 #define SCORPI_SHADER_SPECIALIZE_SAMPLERS 2048u
 #define SCORPI_SHADER_LOGICAL_TEXTURE_SAMPLES 4096u
 #define SCORPI_SHADER_NATIVE_COMPARISON_LEVEL 8192u
+// With SCORPI_SHADER_TYPED_DIMENSIONS_ONLY: the converter's native typed-buffer
+// GetDimensions already excludes the 8-bit descriptor prefix, and its RGB32
+// loads read the descriptor GPU address with no prefix or texture bounds.
+#define SCORPI_SHADER_NATIVE_VIEW_RELATIVE_TYPED_BUFFERS 16384u
 // For texture views. Buffer views use this word for sparse data.
 #define SCORPI_TEXTURE_SAMPLE_COUNT_WORD 6u
 // The renderer has verified native 8-bit spatial border-filter precision on
