@@ -405,8 +405,9 @@ ScorpiLowerViewId(const void *code, size_t size, uint32_t view_id,
 // rasterizer (vertex, domain or geometry shader): the location's render
 // target array index and viewport array index are added to the shader's
 // SV_RenderTargetArrayIndex / SV_ViewportArrayIndex outputs, which are created
-// with the location value when the shader does not write them. A zero
-// location leaves the shader unchanged and *binary null.
+// with the location value when the shader does not write them. Both outputs
+// exist for every location, zero included, so all views of a pipeline share
+// one output interface.
 SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiApplyViewInstanceLocation(const void *code, size_t size,
     uint32_t render_target_array_index, uint32_t viewport_array_index,

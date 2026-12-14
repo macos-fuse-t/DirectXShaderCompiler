@@ -743,7 +743,6 @@ extern "C" int ScorpiApplyViewInstanceLocation(const void *code, size_t size,
   if (!binary || !binary_size || viewport_array_index >= 16 || render_target_array_index >= 2048)
     return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
   *binary = nullptr; *binary_size = 0;
-  if (!render_target_array_index && !viewport_array_index) return SCORPI_DXBC_TO_DXIL_OK;
   try {
     using namespace llvm;
     using namespace hlsl;
@@ -785,10 +784,14 @@ extern "C" int ScorpiApplyViewInstanceLocation(const void *code, size_t size,
       {DXIL::SemanticKind::RenderTargetArrayIndex, "SV_RenderTargetArrayIndex", render_target_array_index},
       {DXIL::SemanticKind::ViewPortArrayIndex, "SV_ViewportArrayIndex", viewport_array_index},
     };
+    // Every view writes both indices, zero included: all views of one
+    // pipeline share an output interface. A Metal render encoder that
+    // switches between mesh pipelines with and without these outputs can
+    // drop the later draw's primitives (D3D12 ViewInstancing conformance).
     for (const auto &location : locations) {
-      if (!location.value) continue;
       const DxilSignatureElement *existing = nullptr;
       for (const auto &e : signature.GetElements()) if (e->GetKind() == location.kind) existing = e.get();
+      if (existing && !location.value) continue;
       if (existing) {
         // The location offsets the shader's own index (32-bit wrapping add).
         for (auto &block : *entry) for (auto &inst : block) {
