@@ -1069,6 +1069,7 @@ uint32_t InspectDxbcRasterizer(const void *code, size_t size) {
         requirements |= SCORPI_RASTERIZER_ORDERED_VIEWS;
       break;
     case D3D10_1_SB_OPCODE_SAMPLE_INFO:
+    case D3D10_1_SB_OPCODE_SAMPLE_POS:
     case D3D10_SB_OPCODE_DCL_INPUT:
     case D3D10_SB_OPCODE_DCL_INPUT_PS:
     case D3D10_SB_OPCODE_DCL_INPUT_PS_SIV:
@@ -1085,6 +1086,9 @@ uint32_t InspectDxbcRasterizer(const void *code, size_t size) {
       } else if (opcode == D3D10_1_SB_OPCODE_SAMPLE_INFO) {
         if (instruction.m_Operands[1].OperandType() == D3D10_SB_OPERAND_TYPE_RASTERIZER)
           requirements |= SCORPI_RASTERIZER_SAMPLE_COUNT;
+      } else if (opcode == D3D10_1_SB_OPCODE_SAMPLE_POS) {
+        if (instruction.m_Operands[1].OperandType() == D3D10_SB_OPERAND_TYPE_RASTERIZER)
+          requirements |= SCORPI_RASTERIZER_SAMPLE_POSITION;
       } else {
         if (instruction.m_Operands[0].OperandType() == D3D11_SB_OPERAND_TYPE_INPUT_COVERAGE_MASK)
           requirements |= SCORPI_RASTERIZER_INPUT_COVERAGE;
@@ -1123,6 +1127,78 @@ std::vector<llvm::CallInst *> RasterizerSampleCountCalls(llvm::Module &module) {
     }
   }
   return calls;
+}
+
+std::vector<llvm::CallInst *> RasterizerSamplePositionCalls(llvm::Module &module) {
+  std::vector<llvm::CallInst *> calls;
+  for (auto &function : module) {
+    if (!function.getName().startswith("dx.op.renderTargetGetSamplePosition"))
+      continue;
+    for (auto *user : function.users()) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(user);
+      auto *opcode = call && call->getNumArgOperands() == 2
+          ? llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0)) : nullptr;
+      if (!call || call->getCalledFunction() != &function || !opcode ||
+          opcode->getZExtValue() != unsigned(hlsl::DXIL::OpCode::RenderTargetGetSamplePosition) ||
+          !call->getType()->isStructTy() || call->getType()->getStructNumElements() != 2)
+        throw std::runtime_error("invalid rasterizer sample-position instruction");
+      calls.push_back(call);
+    }
+  }
+  return calls;
+}
+
+// D3D's standard sample position, in pixels about the center, of sample
+// `index` in a pattern of `count` samples: (0, 0) outside the pattern.
+// Metal's default positions equal these patterns.
+llvm::Value *StandardSamplePosition(llvm::IRBuilder<> &at, llvm::Value *count,
+    llvm::Value *index, unsigned axis) {
+  // Sixteenths of a pixel about its center.
+  static const int8_t two[2][2] = {{4, 4}, {-4, -4}};
+  static const int8_t four[4][2] = {{-2, -6}, {6, -2}, {-6, 2}, {2, 6}};
+  static const int8_t eight[8][2] = {{1, -3}, {-1, 3}, {5, 1}, {-3, -5},
+      {-5, 5}, {-7, -1}, {3, 7}, {7, -7}};
+  static const int8_t sixteen[16][2] = {{1, 1}, {-1, -3}, {-3, 2}, {4, -1},
+      {-5, -2}, {2, 5}, {5, 3}, {3, -5}, {-2, 6}, {0, -7}, {-4, -6}, {-6, 4},
+      {-8, 0}, {7, -4}, {6, 7}, {-7, -8}};
+  static const struct { uint32_t count; const int8_t (*positions)[2]; } patterns[] = {
+      {2, two}, {4, four}, {8, eight}, {16, sixteen}};
+  llvm::Value *offset = at.getInt32(0);
+  for (const auto &pattern : patterns) {
+    auto *selected = at.CreateICmpEQ(count, at.getInt32(pattern.count));
+    for (uint32_t i = 0; i < pattern.count; ++i)
+      offset = at.CreateSelect(at.CreateAnd(selected, at.CreateICmpEQ(index, at.getInt32(i))),
+          at.getInt32(uint32_t(int32_t(pattern.positions[i][axis]))), offset);
+  }
+  return at.CreateFMul(at.CreateSIToFP(offset, at.getFloatTy()),
+      llvm::ConstantFP::get(at.getFloatTy(), 1.0 / 16));
+}
+
+// Replace a sample-position result, read only through extractvalue, by its axes.
+void ReplaceSamplePosition(llvm::CallInst *call, llvm::Value *const axes[2]) {
+  for (auto user = call->user_begin(); user != call->user_end();) {
+    auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(*user++);
+    if (!extract || extract->getNumIndices() != 1 || *extract->idx_begin() > 1)
+      throw std::runtime_error("unexpected sample-position use");
+    extract->replaceAllUsesWith(axes[*extract->idx_begin()]);
+    extract->eraseFromParent();
+  }
+  call->eraseFromParent();
+}
+
+// MSC has no RenderTargetGetSamplePosition. Fold the render target's pattern:
+// D3D's standard positions or the pixel center.
+void LowerRasterizerSamplePositions(const std::vector<llvm::CallInst *> &calls,
+    uint32_t samples, bool center) {
+  for (auto *call : calls) {
+    llvm::IRBuilder<> at(call);
+    // Every sample of a center pattern reads (0, 0), as no pattern does.
+    auto *count = at.getInt32(center ? 0 : samples);
+    llvm::Value *axes[2];
+    for (unsigned axis = 0; axis < 2; ++axis)
+      axes[axis] = StandardSamplePosition(at, count, call->getArgOperand(1), axis);
+    ReplaceSamplePosition(call, axes);
+  }
 }
 
 bool LowerPixelRasterizer(hlsl::DxilModule &dm, uint32_t samples,
@@ -1225,6 +1301,7 @@ extern "C" int ScorpiInspectRasterizerRequirements(const void *code, size_t size
     bool declared = false;
     for (auto &function : *parsed.get())
       declared |= function.getName().startswith("dx.op.renderTargetGetSampleCount") ||
+          function.getName().startswith("dx.op.renderTargetGetSamplePosition") ||
           function.getName().startswith("dx.op.evalCentroid.") ||
           function.getName().startswith("dx.op.coverage.");
     const auto kind=hlsl::GetVersionShaderType(program->ProgramVersion);
@@ -1239,6 +1316,8 @@ extern "C" int ScorpiInspectRasterizerRequirements(const void *code, size_t size
       return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
     if (declared && !RasterizerSampleCountCalls(module).empty())
       *requirements |= SCORPI_RASTERIZER_SAMPLE_COUNT;
+    if (declared && !RasterizerSamplePositionCalls(module).empty())
+      *requirements |= SCORPI_RASTERIZER_SAMPLE_POSITION;
     // Heap-indexed ROVs carry their ordering flag on the handle annotation.
     // They need not have an entry in the shader's UAV declaration table.
     if (bindless_annotations) {
@@ -1336,7 +1415,7 @@ extern "C" int ScorpiInspectRasterizerRequirements(const void *code, size_t size
 
 extern "C" int ScorpiSpecializeRasterizerShader(const void *code, size_t size,
     uint32_t samples, uint32_t forced_samples, uint32_t sample_mask,
-    void **binary, size_t *binary_size, uint32_t *requirements,
+    uint32_t flags, void **binary, size_t *binary_size, uint32_t *requirements,
     char *error, size_t error_size) {
   SetError(error, error_size, "");
   if (!code || !size || !binary || !binary_size)
@@ -1367,10 +1446,13 @@ extern "C" int ScorpiSpecializeRasterizerShader(const void *code, size_t size,
       call->replaceAllUsesWith(ConstantInt::get(call->getType(), samples));
       call->eraseFromParent();
     }
+    const auto positions = RasterizerSamplePositionCalls(*parsed.get());
+    LowerRasterizerSamplePositions(positions, samples,
+        (flags & SCORPI_RASTERIZER_CENTER_SAMPLES) != 0);
     bool native_centroid = false;
     const bool pixel_changed = LowerPixelRasterizer(*dm, samples, forced_samples, sample_mask, native_centroid);
     if (requirements && native_centroid) *requirements |= SCORPI_RASTERIZER_CENTROID;
-    if (calls.empty() && !pixel_changed) return SCORPI_DXBC_TO_DXIL_OK;
+    if (calls.empty() && positions.empty() && !pixel_changed) return SCORPI_DXBC_TO_DXIL_OK;
     for (auto function = parsed.get()->begin(); function != parsed.get()->end();) {
       auto &candidate = *function++;
       if (candidate.isDeclaration() && candidate.getName().startswith("dx.op.") &&

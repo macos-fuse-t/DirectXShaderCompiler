@@ -187,19 +187,25 @@ enum {
   SCORPI_RASTERIZER_ORDERED_VIEWS = 8,
   SCORPI_RASTERIZER_OUTPUT_DEPTH = 16,
   SCORPI_RASTERIZER_OUTPUT_TRIANGLES = 32,
+  SCORPI_RASTERIZER_SAMPLE_POSITION = 64,
 };
 // Inspect once per shader. Ordinary shaders do not require a rasterizer variant.
 SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiInspectRasterizerRequirements(const void *code, size_t size,
     const void *metadata, size_t metadata_size, uint32_t *requirements);
 
-// Fold the logical count, normalize forced input coverage and expose centroid
-// inputs as native interpolants. Returned requirements identify AIR adaptations
-// still needed after native compilation. Null binary means DXIL was unchanged.
+enum {
+  // Every sample of the render target lies at the pixel center.
+  SCORPI_RASTERIZER_CENTER_SAMPLES = 1,
+};
+// Fold the logical count and sample positions, normalize forced input coverage
+// and expose centroid inputs as native interpolants. Returned requirements
+// identify AIR adaptations still needed after native compilation. Null binary
+// means DXIL was unchanged.
 SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiSpecializeRasterizerShader(const void *code, size_t size,
     uint32_t sample_count, uint32_t forced_sample_count, uint32_t sample_mask,
-    void **binary, size_t *binary_size, uint32_t *requirements,
+    uint32_t flags, void **binary, size_t *binary_size, uint32_t *requirements,
     char *error, size_t error_size);
 
 enum {
