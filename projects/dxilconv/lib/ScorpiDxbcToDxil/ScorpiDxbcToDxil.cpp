@@ -599,6 +599,27 @@ extern "C" void ScorpiFreeDxilBinary(void *dxil_binary) {
   std::free(dxil_binary);
 }
 
+// Metal has no shader clock. The SM5 debug cycle counter's value is
+// implementation-defined, so it reads as zero.
+static bool LowerDebugCycleCounter(llvm::Module &module) {
+  using namespace llvm;
+  std::vector<Function *> declarations;
+  for (auto &f : module)
+    if (f.isDeclaration() && f.getName().startswith("dx.op.cycleCounterLegacy"))
+      declarations.push_back(&f);
+  for (auto *f : declarations) {
+    auto *zero = Constant::getNullValue(f->getReturnType());
+    for (auto it = f->user_begin(); it != f->user_end();) {
+      auto *call = dyn_cast<CallInst>(*it++);
+      if (!call) throw std::runtime_error("unexpected cycle counter use");
+      call->replaceAllUsesWith(zero);
+      call->eraseFromParent();
+    }
+    f->eraseFromParent();
+  }
+  return !declarations.empty();
+}
+
 extern "C" int ScorpiStripShaderDebugInfo(const void *code, size_t size,
     void **binary, size_t *binary_size, char *error, size_t error_size) {
   SetError(error, error_size, "");
@@ -617,10 +638,12 @@ extern "C" int ScorpiStripShaderDebugInfo(const void *code, size_t size,
         GetDxilBitcodeSize(program)), "strip-debug", false);
     auto parsed = parseBitcodeFile(source->getMemBufferRef(), context);
     if (!parsed) throw std::runtime_error("invalid DXIL bitcode");
-    if (!StripDebugInfo(**parsed)) return SCORPI_DXBC_TO_DXIL_OK;
+    const bool counter = LowerDebugCycleCounter(**parsed);
+    const bool debug = StripDebugInfo(**parsed);
+    if (!counter && !debug) return SCORPI_DXBC_TO_DXIL_OK;
     auto *dm = DxilModule::TryGetDxilModule(parsed.get().get());
     if (!dm) throw std::runtime_error("missing DXIL module");
-    dm->StripDebugRelatedCode();
+    if (debug) dm->StripDebugRelatedCode();
     CComPtr<AbstractMemoryStream> bitcode, output;
     IFT(CreateMemoryStream(DxcGetThreadMallocNoRef(), &bitcode));
     IFT(CreateMemoryStream(DxcGetThreadMallocNoRef(), &output));
