@@ -2872,6 +2872,33 @@ bool LowerProgrammableGatherOffsets(hlsl::DxilModule &dm) {
   return changed;
 }
 
+// D3D reads (0, 0) for an unbound resource or a sample index outside the
+// resource's count; MSC's lowering returns a pattern position for both. Read
+// the count from the resource, which is zero for a null descriptor.
+bool LowerTextureSamplePositions(hlsl::DxilModule &dm) {
+  std::vector<llvm::CallInst *> calls;
+  for (auto &function : dm.GetModule()->functions()) for (auto &block : function)
+    for (auto &instruction : block) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&instruction);
+      if (!call || call->getNumArgOperands() != 3 || !call->getCalledFunction() ||
+          !call->getCalledFunction()->getName().startswith("dx.op.")) continue;
+      auto *opcode = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+      if (opcode && opcode->getZExtValue() == unsigned(hlsl::DXIL::OpCode::Texture2DMSGetSamplePosition))
+        calls.push_back(call);
+    }
+  for (auto *call : calls) {
+    llvm::IRBuilder<> b(call);
+    auto *dimensions = b.CreateCall(dm.GetOP()->GetOpFunc(hlsl::DXIL::OpCode::GetDimensions, b.getVoidTy()),
+        {b.getInt32(unsigned(hlsl::DXIL::OpCode::GetDimensions)), call->getArgOperand(1), b.getInt32(0)});
+    auto *count = b.CreateExtractValue(dimensions, {3});
+    llvm::Value *axes[2];
+    for (unsigned axis = 0; axis < 2; ++axis)
+      axes[axis] = StandardSamplePosition(b, count, call->getArgOperand(2), axis);
+    ReplaceSamplePosition(call, axes);
+  }
+  return !calls.empty();
+}
+
 // D3D gathers the texel that lies off every face at a cube corner as the
 // average of the other three; Metal repeats a face texel there.
 bool LowerCubeGatherCorners(hlsl::DxilModule &dm) {
@@ -3564,7 +3591,9 @@ extern "C" int ScorpiLowerTextureLayouts(const void *code, size_t size, int spli
       return kind == TextureKind::Texture1D ? TextureKind::Texture2D :
           kind == TextureKind::Texture1DArray ? TextureKind::Texture2DArray : kind;
     };
-    bool changed = false;
+    // Before the eight-sample split and single-sample views, which rewrite
+    // the sample count this lowering reads.
+    bool changed = LowerTextureSamplePositions(*dm);
     if (split_msaa8) {
       std::string message;
       if (!scorpi::PrepareMsaa8TextureLoads(*dm,message,changed,policy,policy_count)) throw std::runtime_error(message);
