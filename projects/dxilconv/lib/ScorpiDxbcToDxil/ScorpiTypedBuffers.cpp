@@ -579,6 +579,37 @@ public:
       if (Opcode(call) == OpCode::BufferLoad) ZeroInvalidLoad(call, b.CreateOr(valid, b.CreateNot(rgb32)));
     }
     call->setArgOperand(indexOperand, b.CreateAdd(bounded, offset));
+    if (mayBeRGB32 && Opcode(call) == OpCode::BufferLoad)
+      ReadRGB32LoadAsXYZ(call, b.CreateICmpEQ(scale, b.getInt32(3)), valid);
+  }
+
+  // The native RGB32 addressing covers only a load read as exactly x, y and
+  // z. DXBC declares four-component views, so a w read, or a partial read,
+  // otherwise falls back to one scalar texel. RGB32 has no w channel: D3D
+  // returns 1 there, or 0 out of bounds. Another format bound to the same
+  // register reads its native w from a separate load.
+  static void ReadRGB32LoadAsXYZ(CallInst *call, Value *rgb32, Value *valid) {
+    std::array<std::vector<ExtractValueInst *>, 4> components;
+    for (auto *user : call->users()) {
+      auto *extract = dyn_cast<ExtractValueInst>(user);
+      if (!extract || extract->getNumIndices() != 1) return;
+      if (*extract->idx_begin() < 4) components[*extract->idx_begin()].push_back(extract);
+    }
+    IRBuilder<> b(call->getNextNode());
+    for (unsigned c = 0; c < 3; ++c)
+      if (components[c].empty()) b.CreateExtractValue(call, c);
+    if (components[3].empty()) return;
+    auto *native = cast<CallInst>(call->clone());
+    native->insertAfter(call);
+    b.SetInsertPoint(native->getNextNode());
+    Type *type = components[3].front()->getType();
+    Constant *one = type->isFloatingPointTy() ? ConstantFP::get(type, 1.0) : ConstantInt::get(type, 1);
+    Value *w = b.CreateSelect(rgb32, b.CreateSelect(valid, one, Constant::getNullValue(type)),
+        b.CreateExtractValue(native, 3));
+    for (auto *extract : components[3]) {
+      extract->replaceAllUsesWith(w);
+      extract->eraseFromParent();
+    }
   }
 
   // Replaces the loaded value components with zero where keep is false. The
