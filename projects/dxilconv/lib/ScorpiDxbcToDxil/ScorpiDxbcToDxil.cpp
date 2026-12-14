@@ -2789,6 +2789,89 @@ bool LowerProgrammableGatherOffsets(hlsl::DxilModule &dm) {
   }
   return changed;
 }
+
+// D3D gathers the texel that lies off every face at a cube corner as the
+// average of the other three; Metal repeats a face texel there.
+bool LowerCubeGatherCorners(hlsl::DxilModule &dm) {
+  std::vector<llvm::CallInst *> gathers;
+  for (auto &function : dm.GetModule()->functions()) for (auto &block : function)
+    for (auto &instruction : block) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&instruction);
+      if (!call || call->getNumArgOperands() < 10 || !call->getCalledFunction() ||
+          !call->getCalledFunction()->getName().startswith("dx.op.")) continue;
+      auto *opcode = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+      if (!opcode || opcode->getZExtValue() != unsigned(hlsl::DXIL::OpCode::TextureGather)) continue;
+      const auto kind = OriginalTextureKind(call->getArgOperand(1), dm);
+      auto *result = llvm::dyn_cast<llvm::StructType>(call->getType());
+      if ((kind == TextureKind::TextureCube || kind == TextureKind::TextureCubeArray) &&
+          result && result->getNumElements() >= 4 && result->getElementType(0)->isFloatingPointTy())
+        gathers.push_back(call);
+    }
+  for (auto *call : gathers) {
+    // DXIL reads operation results only through extractvalue.
+    std::vector<llvm::ExtractValueInst *> reads;
+    for (auto *user : call->users()) {
+      auto *read = llvm::dyn_cast<llvm::ExtractValueInst>(user);
+      if (!read || read->getNumIndices() != 1) throw std::runtime_error("unsupported cube gather result use");
+      reads.push_back(read);
+    }
+    llvm::IRBuilder<> b(call->getNextNode());
+    auto *f32 = b.getFloatTy();
+    auto fabs = [&](llvm::Value *x) {
+      return b.CreateCall(dm.GetOP()->GetOpFunc(hlsl::DXIL::OpCode::FAbs, f32),
+          {b.getInt32(unsigned(hlsl::DXIL::OpCode::FAbs)), x});
+    };
+    llvm::Value *x = call->getArgOperand(3), *y = call->getArgOperand(4), *z = call->getArgOperand(5);
+    auto *ax = fabs(x), *ay = fabs(y), *az = fabs(z);
+    // Face selection and face axes follow D3D: z wins ties, then y.
+    auto *zMajor = b.CreateAnd(b.CreateFCmpOGE(az, ax), b.CreateFCmpOGE(az, ay));
+    auto *yMajor = b.CreateAnd(b.CreateNot(zMajor), b.CreateFCmpOGE(ay, ax));
+    auto neg = [&](llvm::Value *v) { return b.CreateFNeg(v); };
+    auto pick = [&](llvm::Value *onX, llvm::Value *onY, llvm::Value *onZ) {
+      return b.CreateSelect(zMajor, onZ, b.CreateSelect(yMajor, onY, onX));
+    };
+    auto *major = pick(ax, ay, az);
+    auto *signX = b.CreateFCmpOLT(x, llvm::ConstantFP::get(f32, 0));
+    auto *signY = b.CreateFCmpOLT(y, llvm::ConstantFP::get(f32, 0));
+    auto *signZ = b.CreateFCmpOLT(z, llvm::ConstantFP::get(f32, 0));
+    auto *s = pick(b.CreateSelect(signX, z, neg(z)), x, b.CreateSelect(signZ, neg(x), x));
+    auto *t = pick(neg(y), b.CreateSelect(signY, neg(z), z), neg(y));
+    auto *dimensions = b.CreateCall(dm.GetOP()->GetOpFunc(hlsl::DXIL::OpCode::GetDimensions, b.getVoidTy()),
+        {b.getInt32(unsigned(hlsl::DXIL::OpCode::GetDimensions)), call->getArgOperand(1), b.getInt32(0)});
+    auto *size = b.CreateUIToFP(b.CreateExtractValue(dimensions, {0}), f32);
+    auto texel = [&](llvm::Value *coordinate) {
+      auto *position = b.CreateFSub(b.CreateFMul(b.CreateFMul(b.CreateFAdd(b.CreateFDiv(coordinate, major),
+          llvm::ConstantFP::get(f32, 1)), llvm::ConstantFP::get(f32, .5)), size), llvm::ConstantFP::get(f32, .5));
+      return b.CreateCall(dm.GetOP()->GetOpFunc(hlsl::DXIL::OpCode::Round_ni, f32),
+          {b.getInt32(unsigned(hlsl::DXIL::OpCode::Round_ni)), position});
+    };
+    auto *last = b.CreateFSub(size, llvm::ConstantFP::get(f32, 1));
+    auto *i0 = texel(s), *j0 = texel(t);
+    auto *left = b.CreateFCmpOLT(i0, llvm::ConstantFP::get(f32, 0)), *right = b.CreateFCmpOGE(i0, last);
+    auto *top = b.CreateFCmpOLT(j0, llvm::ConstantFP::get(f32, 0)), *bottom = b.CreateFCmpOGE(j0, last);
+    // Components x,y,z,w hold texels (i0,j1),(i1,j1),(i1,j0),(i0,j0).
+    llvm::Value *missing[4] = {b.CreateAnd(left, bottom), b.CreateAnd(right, bottom),
+                               b.CreateAnd(right, top), b.CreateAnd(left, top)};
+    auto *corner = b.CreateAnd(b.CreateOr(left, right), b.CreateOr(top, bottom));
+    llvm::Value *values[4], *sum = nullptr;
+    for (unsigned c = 0; c < 4; ++c) {
+      values[c] = b.CreateExtractValue(call, {c});
+      sum = sum ? b.CreateFAdd(sum, values[c]) : values[c];
+    }
+    auto *third = llvm::ConstantFP::get(values[0]->getType(), 1.0 / 3.0);
+    llvm::Value *corrected[4];
+    for (unsigned c = 0; c < 4; ++c)
+      corrected[c] = b.CreateSelect(b.CreateAnd(corner, missing[c]),
+          b.CreateFMul(b.CreateFSub(sum, values[c]), third), values[c]);
+    for (auto *read : reads) {
+      const unsigned c = *read->idx_begin();
+      if (c >= 4) continue;
+      read->replaceAllUsesWith(corrected[c]);
+      read->eraseFromParent();
+    }
+  }
+  return !gathers.empty();
+}
 }
 
 extern "C" int ScorpiLowerTypedBufferViews(const void *code, size_t size,
@@ -3406,6 +3489,7 @@ extern "C" int ScorpiLowerTextureLayouts(const void *code, size_t size, int spli
     }
     changed |= LowerSingleSampleTextureViews(*dm, policy, policy_count);
     changed |= LowerProgrammableGatherOffsets(*dm);
+    changed |= LowerCubeGatherCorners(*dm);
     for (const auto &resource : dm->GetSRVs()) changed |= promoted(resource->GetKind()) != resource->GetKind();
     for (const auto &resource : dm->GetUAVs()) changed |= promoted(resource->GetKind()) != resource->GetKind();
     if (!changed) return SCORPI_DXBC_TO_DXIL_OK;
