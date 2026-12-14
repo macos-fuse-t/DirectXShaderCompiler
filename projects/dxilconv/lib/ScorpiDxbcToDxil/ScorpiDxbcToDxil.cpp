@@ -2737,6 +2737,58 @@ TextureKind OriginalTextureKind(llvm::Value *value, hlsl::DxilModule &dm,
   }
   return TextureKind::Invalid;
 }
+
+// D3D gather offsets use the low six bits of each component as a signed
+// value in [-32,31]; Metal honors only constant offsets in [-8,7]. Offsets
+// outside that range move the normalized coordinate by whole texels of the
+// gathered level instead, which addressing then treats as D3D does.
+bool LowerProgrammableGatherOffsets(hlsl::DxilModule &dm) {
+  std::vector<llvm::CallInst *> gathers;
+  for (auto &function : dm.GetModule()->functions()) for (auto &block : function)
+    for (auto &instruction : block) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&instruction);
+      if (!call || call->getNumArgOperands() < 9 || !call->getCalledFunction() ||
+          !call->getCalledFunction()->getName().startswith("dx.op.")) continue;
+      auto *opcode = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+      if (opcode && (opcode->getZExtValue() == unsigned(hlsl::DXIL::OpCode::TextureGather) ||
+                     opcode->getZExtValue() == unsigned(hlsl::DXIL::OpCode::TextureGatherCmp)))
+        gathers.push_back(call);
+    }
+  bool changed = false;
+  for (auto *call : gathers) {
+    llvm::IRBuilder<> b(call);
+    bool fold = false;
+    llvm::Value *offsets[2]{};
+    for (unsigned axis = 0; axis < 2; ++axis) {
+      auto *offset = call->getArgOperand(7 + axis);
+      if (llvm::isa<llvm::UndefValue>(offset)) continue;
+      if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(offset)) {
+        const int32_t wrapped = int32_t(uint32_t(constant->getZExtValue()) << 26) >> 26;
+        if (wrapped >= -8 && wrapped <= 7) {
+          if (wrapped != int32_t(constant->getSExtValue())) {
+            call->setArgOperand(7 + axis, b.getInt32(uint32_t(wrapped)));
+            changed = true;
+          }
+          continue;
+        }
+      }
+      offsets[axis] = b.CreateAShr(b.CreateShl(offset, 26), 26);
+      fold = true;
+    }
+    if (!fold) continue;
+    auto *dimensions = b.CreateCall(dm.GetOP()->GetOpFunc(hlsl::DXIL::OpCode::GetDimensions, b.getVoidTy()),
+        {b.getInt32(unsigned(hlsl::DXIL::OpCode::GetDimensions)), call->getArgOperand(1), b.getInt32(0)});
+    for (unsigned axis = 0; axis < 2; ++axis) {
+      if (!offsets[axis]) continue;
+      auto *size = b.CreateUIToFP(b.CreateExtractValue(dimensions, {axis}), b.getFloatTy());
+      call->setArgOperand(3 + axis, b.CreateFAdd(call->getArgOperand(3 + axis),
+          b.CreateFDiv(b.CreateSIToFP(offsets[axis], b.getFloatTy()), size)));
+      call->setArgOperand(7 + axis, b.getInt32(0));
+    }
+    changed = true;
+  }
+  return changed;
+}
 }
 
 extern "C" int ScorpiLowerTypedBufferViews(const void *code, size_t size,
@@ -3353,6 +3405,7 @@ extern "C" int ScorpiLowerTextureLayouts(const void *code, size_t size, int spli
       if (!scorpi::PrepareMsaa8TextureLoads(*dm,message,changed,policy,policy_count)) throw std::runtime_error(message);
     }
     changed |= LowerSingleSampleTextureViews(*dm, policy, policy_count);
+    changed |= LowerProgrammableGatherOffsets(*dm);
     for (const auto &resource : dm->GetSRVs()) changed |= promoted(resource->GetKind()) != resource->GetKind();
     for (const auto &resource : dm->GetUAVs()) changed |= promoted(resource->GetKind()) != resource->GetKind();
     if (!changed) return SCORPI_DXBC_TO_DXIL_OK;
