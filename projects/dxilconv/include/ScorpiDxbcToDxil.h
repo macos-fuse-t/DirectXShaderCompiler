@@ -416,6 +416,13 @@ ScorpiApplyViewInstanceLocation(const void *code, size_t size,
 // Report whether ScorpiUnrollMeshOutputLoops must rewrite a mesh shader.
 SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiInspectMeshOutputRows(const void *code, size_t size, int *required);
+
+// The DXIL shader kind of a shader or library (hlsl::DXIL::ShaderKind, as
+// D3D12_SHVER_GET_TYPE reports it) and, for a shader, the name of its entry
+// function, NUL-terminated (empty for a library).
+SCORPI_DXBC_TO_DXIL_EXPORT int
+ScorpiInspectEntryPoint(const void *code, size_t size, uint32_t *shader_kind,
+    char *name, size_t name_size);
 // Fully unroll bounded mesh loops that dynamically index output signature rows,
 // and lower SV_CullDistance outputs to SV_CullPrimitive. Unchanged shaders
 // return null output.

@@ -2029,6 +2029,34 @@ extern "C" int ScorpiInspectMeshOutputRows(const void *code, size_t size, int *r
   } catch (...) { return SCORPI_DXBC_TO_DXIL_INVALID_SHADER; }
 }
 
+extern "C" int ScorpiInspectEntryPoint(const void *code, size_t size, uint32_t *shader_kind,
+                                       char *name, size_t name_size) {
+  if (!shader_kind || !name || !name_size) return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
+  *shader_kind = 0;
+  name[0] = '\0';
+  try {
+    DxcMallocScope malloc_scope;
+    auto normalized = ConvertToDxilBinary(code, size, nullptr, 0);
+    auto *container = reinterpret_cast<const hlsl::DxilContainerHeader *>(normalized.data());
+    if (!hlsl::IsValidDxilContainer(container, normalized.size())) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+    auto *program = hlsl::GetDxilProgramHeader(container, hlsl::DFCC_DXIL);
+    if (!program) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+    llvm::LLVMContext context;
+    auto source = llvm::MemoryBuffer::getMemBuffer(llvm::StringRef(
+        hlsl::GetDxilBitcodeData(program), hlsl::GetDxilBitcodeSize(program)), "entry-point-inspect", false);
+    auto parsed = llvm::parseBitcodeFile(source->getMemBufferRef(), context);
+    if (!parsed) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+    auto *dm = hlsl::DxilModule::TryGetDxilModule(parsed.get().get());
+    if (!dm || !dm->GetShaderModel()) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+    *shader_kind = static_cast<uint32_t>(dm->GetShaderModel()->GetKind());
+    if (dm->GetShaderModel()->IsLib()) return SCORPI_DXBC_TO_DXIL_OK;
+    const std::string &entry = dm->GetEntryFunctionName();
+    if (entry.size() >= name_size) return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
+    std::memcpy(name, entry.c_str(), entry.size() + 1);
+    return SCORPI_DXBC_TO_DXIL_OK;
+  } catch (...) { return SCORPI_DXBC_TO_DXIL_INVALID_SHADER; }
+}
+
 static int InspectShaderLinkage(
     const void *code, size_t size, const void *metadata, size_t metadata_size,
     ScorpiShaderLinkageElement **elements, size_t *count,
