@@ -667,6 +667,151 @@ extern "C" int ScorpiStripShaderDebugInfo(const void *code, size_t size,
   }
 }
 
+// Microsoft's DXBC-to-DXIL converter (D3D11on12) declares every DXBC input
+// and output register as its own one-row signature element, and keeps an
+// indexed register range (dcl_indexRange) as a dynamic row of one element in
+// the range. DXBC indexes registers, so that row reaches the registers of the
+// elements after the element (or before it, for a negative row). DXIL bounds
+// a row to its element, and Metal Shader Converter reads and writes only the
+// element. Each dynamic row of a one-row element becomes a switch over the
+// signature registers that hold the accessed component. Elements with several
+// rows are DXIL arrays and keep their dynamic rows.
+static bool LowerDynamicRegisterRows(hlsl::DxilModule &dm) {
+  using namespace llvm;
+  using namespace hlsl;
+  struct Access { CallInst *call; DxilSignature *signature; };
+  std::vector<Access> accesses;
+  for (auto &f : *dm.GetModule()) {
+    if (!f.isDeclaration() || !f.getName().startswith("dx.op.")) continue;
+    for (auto *user : f.users()) {
+      auto *call = dyn_cast<CallInst>(user);
+      if (!call || call->getNumArgOperands() < 4) continue;
+      auto *opcode = dyn_cast<ConstantInt>(call->getArgOperand(0));
+      if (!opcode) continue;
+      DxilSignature *signature = nullptr;
+      switch (DXIL::OpCode(opcode->getZExtValue())) {
+      case DXIL::OpCode::LoadInput: signature = &dm.GetInputSignature(); break;
+      case DXIL::OpCode::StoreOutput:
+      case DXIL::OpCode::LoadOutputControlPoint: signature = &dm.GetOutputSignature(); break;
+      case DXIL::OpCode::LoadPatchConstant:
+      case DXIL::OpCode::StorePatchConstant: signature = &dm.GetPatchConstOrPrimSignature(); break;
+      default: continue;
+      }
+      if (isa<Constant>(call->getArgOperand(2))) continue;
+      auto *id = dyn_cast<ConstantInt>(call->getArgOperand(1));
+      if (!id || id->getZExtValue() >= signature->GetElements().size())
+        throw std::runtime_error("dynamic signature row with an invalid element");
+      if (signature->GetElement(unsigned(id->getZExtValue())).GetRows() == 1)
+        accesses.push_back({call, signature});
+    }
+  }
+  for (const auto &access : accesses) {
+    auto *call = access.call;
+    const auto &signature = *access.signature;
+    const auto &base = signature.GetElement(unsigned(cast<ConstantInt>(call->getArgOperand(1))->getZExtValue()));
+    auto *column = dyn_cast<ConstantInt>(call->getArgOperand(3));
+    if (!base.IsAllocated() || !column)
+      throw std::runtime_error("dynamic signature row of an unallocated element");
+    const unsigned component = base.GetStartCol() + unsigned(column->getZExtValue());
+    const auto opcode = DXIL::OpCode(cast<ConstantInt>(call->getArgOperand(0))->getZExtValue());
+    const bool store = call->getType()->isVoidTy();
+    Type *type = store ? call->getArgOperand(4)->getType() : call->getType();
+    if (!type->isIntegerTy(32) && !type->isFloatTy())
+      throw std::runtime_error("dynamic signature row of a non-32-bit component");
+    LLVMContext &context = call->getContext();
+    IRBuilder<> at(call);
+    auto *reg = at.CreateAdd(call->getArgOperand(2), at.getInt32(uint32_t(base.GetStartRow())));
+    BasicBlock *head = call->getParent();
+    BasicBlock *tail = head->splitBasicBlock(call, "dynamic.row.end");
+    head->getTerminator()->eraseFromParent();
+    auto *cases = SwitchInst::Create(reg, tail, 0, head);
+    // A register outside every element reads as zero and drops its write.
+    PHINode *value = store ? nullptr : PHINode::Create(type, 0, "dynamic.row", call);
+    if (value) value->addIncoming(Constant::getNullValue(type), head);
+    std::set<int> registers;
+    for (const auto &element : signature.GetElements()) {
+      if (!element->IsAllocated() || element->GetCompType().GetSizeInBits() != 32 ||
+          component < element->GetStartCol() ||
+          component >= element->GetStartCol() + element->GetCols())
+        continue;
+      if (opcode == DXIL::OpCode::StoreOutput && dm.GetShaderModel()->IsGS() &&
+          element->GetOutputStream() != base.GetOutputStream())
+        continue;
+      Type *elementType = element->GetCompType().IsFloatTy() ? Type::getFloatTy(context) :
+          Type::getInt32Ty(context);
+      Function *op = dm.GetOP()->GetOpFunc(opcode, elementType);
+      for (unsigned row = 0; row < element->GetRows(); ++row) {
+        const int index = element->GetStartRow() + int(row);
+        if (!registers.insert(index).second)
+          throw std::runtime_error("signature elements share a register component");
+        auto *block = BasicBlock::Create(context, "dynamic.row.case", head->getParent(), tail);
+        IRBuilder<> b(block);
+        SmallVector<Value *, 6> args(call->arg_operands().begin(), call->arg_operands().end());
+        args[1] = b.getInt32(element->GetID());
+        args[2] = b.getInt32(row);
+        args[3] = b.getInt8(uint8_t(component - element->GetStartCol()));
+        if (store) args[4] = b.CreateBitCast(args[4], elementType);
+        auto *result = b.CreateCall(op, args);
+        result->setDebugLoc(call->getDebugLoc());
+        if (value) value->addIncoming(b.CreateBitCast(result, type), block);
+        b.CreateBr(tail);
+        cases->addCase(b.getInt32(uint32_t(index)), block);
+      }
+    }
+    if (value) call->replaceAllUsesWith(value);
+    call->eraseFromParent();
+  }
+  return !accesses.empty();
+}
+
+extern "C" int ScorpiLowerDynamicRegisterRows(const void *code, size_t size,
+    void **binary, size_t *binary_size, char *error, size_t error_size) {
+  SetError(error, error_size, "");
+  if (!binary || !binary_size) return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
+  *binary = nullptr; *binary_size = 0;
+  try {
+    using namespace llvm;
+    using namespace hlsl;
+    DxcMallocScope malloc_scope;
+    auto normalized = ConvertToDxilBinary(code, size, nullptr, 0);
+    auto *container = reinterpret_cast<const DxilContainerHeader *>(normalized.data());
+    if (!IsValidDxilContainer(container, normalized.size()))
+      throw std::runtime_error("invalid dynamic-row shader container");
+    auto *program = GetDxilProgramHeader(container, DFCC_DXIL);
+    if (!program) throw std::runtime_error("missing dynamic-row DXIL program");
+    LLVMContext context;
+    auto source = MemoryBuffer::getMemBuffer(StringRef(GetDxilBitcodeData(program),
+        GetDxilBitcodeSize(program)), "dynamic-row", false);
+    auto parsed = parseBitcodeFile(source->getMemBufferRef(), context);
+    if (!parsed) throw std::runtime_error("invalid dynamic-row DXIL bitcode");
+    auto *dm = DxilModule::TryGetDxilModule(parsed.get().get());
+    if (!dm) throw std::runtime_error("missing dynamic-row DXIL module");
+    if (dm->GetShaderModel()->IsCS() || !LowerDynamicRegisterRows(*dm))
+      return SCORPI_DXBC_TO_DXIL_OK;
+    if (verifyModule(*parsed.get())) throw std::runtime_error("invalid dynamic-row lowering IR");
+    dm->GetSerializedViewIdState().clear();
+    DxilModule::ClearDxilMetadata(*parsed.get()); dm->EmitDxilMetadata();
+    CComPtr<AbstractMemoryStream> bitcode, output;
+    IFT(CreateMemoryStream(DxcGetThreadMallocNoRef(), &bitcode));
+    IFT(CreateMemoryStream(DxcGetThreadMallocNoRef(), &output));
+    { raw_stream_ostream stream(bitcode.p); WriteBitcodeToFile(parsed.get().get(), stream); }
+    SerializeDxilContainerForModule(dm, bitcode, nullptr, output, StringRef(), SerializeDxilFlags::None);
+    auto *result = std::malloc(output->GetPtrSize());
+    if (!result) throw std::runtime_error("dynamic-row output allocation failed");
+    std::memcpy(result, output->GetPtr(), output->GetPtrSize());
+    auto *header = static_cast<DxilContainerHeader *>(result);
+    constexpr uint32_t hashOffset = uint32_t(offsetof(DxilContainerHeader, Version));
+    ComputeHashRetail(static_cast<const uint8_t *>(result) + hashOffset,
+        header->ContainerSizeInBytes - hashOffset, header->Hash.Digest);
+    *binary = result; *binary_size = output->GetPtrSize();
+    return SCORPI_DXBC_TO_DXIL_OK;
+  } catch (const std::exception &exception) {
+    SetError(error, error_size, exception.what()); return SCORPI_DXBC_TO_DXIL_CONVERSION_FAILED;
+  } catch (...) {
+    SetError(error, error_size, "unexpected dynamic-row lowering failure"); return SCORPI_DXBC_TO_DXIL_INTERNAL_ERROR;
+  }
+}
+
 extern "C" int ScorpiLowerViewId(const void *code, size_t size, uint32_t view_id,
     void **binary, size_t *binary_size, char *error, size_t error_size) {
   SetError(error, error_size, "");

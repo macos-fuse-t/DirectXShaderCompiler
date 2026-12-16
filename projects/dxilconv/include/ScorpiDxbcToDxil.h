@@ -393,6 +393,14 @@ SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiLowerGeometryPrimitiveId(const void *code, size_t size, void **binary,
     size_t *binary_size, char *error, size_t error_size);
 
+// Rewrite dynamic rows of one-row signature elements, which DXBC-converted
+// DXIL uses to index a register range across consecutive elements, as
+// switches over the signature registers. Shaders without such rows are left
+// unchanged and *binary stays null.
+SCORPI_DXBC_TO_DXIL_EXPORT int
+ScorpiLowerDynamicRegisterRows(const void *code, size_t size,
+    void **binary, size_t *binary_size, char *error, size_t error_size);
+
 // Replace SV_ViewID (dx.op.viewID) with a constant view index. Metal Shader
 // Converter has no view-instancing input; a pipeline without view instancing
 // defines SV_ViewID as 0. Shaders that do not read it are left unchanged and
