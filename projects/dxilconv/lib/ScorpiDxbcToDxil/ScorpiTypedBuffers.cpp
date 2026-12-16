@@ -745,9 +745,6 @@ public:
     auto *sampler = call->getArgOperand(2);
     auto *state = Word(sampler, 2);
     auto *bias = Word(sampler, 4);
-    auto *minimum = Word(sampler, 5);
-    auto *maximum = Word(sampler, 3);
-    auto *resourceMinimum = Word(texture, 4);
     IRBuilder<> b(call);
     auto f = [&](double x) { return ConstantFP::get(b.getFloatTy(), x); };
     auto op = [&](OpCode code, Value *x) { return Call(b, code, b.getFloatTy(), {x}); };
@@ -799,6 +796,36 @@ public:
     }
     Value *rawLOD =
         b.CreateFAdd(b.CreateFMul(op(OpCode::Log, squaredFootprint), f(.5)), b.CreateBitCast(bias, b.getFloatTy()));
+    FinishLOD(b, call, rawLOD, dimensions);
+  }
+
+  // The native fragment LOD query omits the sampler's MipLODBias, which the
+  // converter applies only inside sample instructions. Bias the native
+  // unclamped LOD, then clamp it like the compute query. Queries whose bound
+  // sampler has no bias stay native.
+  void RewriteBiasedLOD(CallInst *call) {
+    IRBuilder<> b(call);
+    auto *unclamped = cast<CallInst>(call->clone());
+    unclamped->setArgOperand(6, b.getFalse());
+    b.Insert(unclamped);
+    auto *bias = b.CreateBitCast(Word(call->getArgOperand(2), 4), b.getFloatTy());
+    auto *dimensions = Call(b, OpCode::GetDimensions, b.getVoidTy(), {call->getArgOperand(1), b.getInt32(0)});
+    FinishLOD(b, call, b.CreateFAdd(unclamped, bias), dimensions);
+  }
+
+  // D3D's clamped LOD: sampler MaxLOD/MinLOD, resource MinLOD and the mip
+  // range, then point-mip rounding. The unclamped query returns rawLOD.
+  void FinishLOD(IRBuilder<> &b, CallInst *call, Value *rawLOD, Value *dimensions) {
+    auto *texture = call->getArgOperand(1);
+    auto *sampler = call->getArgOperand(2);
+    auto *state = Word(sampler, 2);
+    auto *maximum = Word(sampler, 3);
+    auto *minimum = Word(sampler, 5);
+    auto *resourceMinimum = Word(texture, 4);
+    auto f = [&](double x) { return ConstantFP::get(b.getFloatTy(), x); };
+    auto op = [&](OpCode code, Value *x) { return Call(b, code, b.getFloatTy(), {x}); };
+    auto max = [&](Value *x, Value *y) { return Call(b, OpCode::FMax, b.getFloatTy(), {x, y}); };
+    auto min = [&](Value *x, Value *y) { return Call(b, OpCode::FMin, b.getFloatTy(), {x, y}); };
     Value *lod = rawLOD;
     auto *clamped = call->getArgOperand(6);
     auto *last = b.CreateUIToFP(b.CreateSub(b.CreateExtractValue(dimensions, 3), b.getInt32(1)), b.getFloatTy());
@@ -3195,6 +3222,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
   std::vector<std::pair<CallInst *, ResourceKind>> samples;
   std::vector<CallInst *> gradientBiasSamples;
   std::vector<std::pair<CallInst *, ResourceKind>> computeLODs;
+  std::vector<CallInst *> biasedLODs;
   std::vector<CallInst *> textureLoads;
   std::vector<CallInst *> bufferLoads;
   std::vector<CallInst *> rawLoads;
@@ -3248,7 +3276,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
     if (op == OpCode::CalculateLOD && dm.GetShaderModel()->IsCS()) {
       std::set<Value *> seen;
       computeLODs.emplace_back(call, Kind(call->getArgOperand(1),dm,seen));
-    }
+    } else if (op == OpCode::CalculateLOD) biasedLODs.push_back(call);
     if(op==OpCode::CheckAccessFullyMapped)feedbackChecks.push_back(call);
     if (op == OpCode::BufferLoad || op == OpCode::RawBufferLoad) bufferLoads.push_back(call);
     if (op == OpCode::TextureLoad) {
@@ -3320,6 +3348,11 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
         return !(options & SCORPI_SHADER_BINDING_POLICY) ||
             !(requirements(call->getArgOperand(2)) & SCORPI_SAMPLING_GRADIENT_LOD_BIAS);
       }), gradientBiasSamples.end());
+  biasedLODs.erase(std::remove_if(biasedLODs.begin(), biasedLODs.end(),
+      [&](CallInst *call) {
+        return !(options & SCORPI_SHADER_BINDING_POLICY) ||
+            !(requirements(call->getArgOperand(2)) & SCORPI_SAMPLING_GRADIENT_LOD_BIAS);
+      }), biasedLODs.end());
   bufferLoads.erase(std::remove_if(bufferLoads.begin(), bufferLoads.end(),
       [&](CallInst *call) { return !feedbackUsed(call); }), bufferLoads.end());
   if (options & (SCORPI_SHADER_NATIVE_TYPED_BUFFERS | SCORPI_SHADER_BINDING_POLICY))
@@ -3403,7 +3436,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
       [&](CallInst *call){return cubeGradients.count(call)!=0;}),gradientBiasSamples.end());
   if (rawLoads.empty() && calls.empty() && samples.empty() && textureLoads.empty() && bufferLoads.empty() &&
       nullBufferAccesses.empty() && appendStores.empty() && textureSampleCounts.empty() &&
-      rootDimensions.empty() && pointCubeSamples.empty() && gradientBiasSamples.empty() && computeLODs.empty()) return orderedInterfaceHelpers || foldedCountingLoops || inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || loweredUnsignedDivision || loweredIsNormal || fixedTrig || loweredIntegerArithmetic;
+      rootDimensions.empty() && pointCubeSamples.empty() && gradientBiasSamples.empty() && computeLODs.empty() && biasedLODs.empty()) return orderedInterfaceHelpers || foldedCountingLoops || inlinedSubroutines || inlinedHullAtomics || promotedStaticTemps || widenedMinimumPrecisionIO || roundedMinimumPrecision || preservedHalfRounding || preservedMinimumNonfinite || flatFloatInputs || unormDepth || loweredDomainInputs || flushedMath || loweredUnsignedDivision || loweredIsNormal || fixedTrig || loweredIntegerArithmetic;
   // Only statuses whose producers are replaced use our canonical 0/1 ABI.
   // Leave unrelated instructions' opaque statuses to the native converter.
   for(auto *check:feedbackChecks){
@@ -3453,7 +3486,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
       return true;
     }), bufferLoads.end());
   if (!rootDimensions.empty() || !calls.empty() || !samples.empty() || !textureLoads.empty() || !bufferLoads.empty() ||
-      !textureSampleCounts.empty() || !pointCubeSamples.empty() || !gradientBiasSamples.empty() || !computeLODs.empty()) {
+      !textureSampleCounts.empty() || !pointCubeSamples.empty() || !gradientBiasSamples.empty() || !computeLODs.empty() || !biasedLODs.empty()) {
     if (space == UINT32_MAX)
       throw std::runtime_error("typed-buffer metadata root binding missing");
     Lowering lowering(dm, bindings, count, space, selfOffset, options, policy, policyCount);
@@ -3476,6 +3509,7 @@ bool ScorpiLowerTypedBuffers(DxilModule &dm, const ScorpiTypedBufferBinding *bin
     // already includes sampler bias. Repair only the retained native sample.
     for (auto *call : gradientBiasSamples) lowering.RewriteGradientBias(call);
     for (auto &query : computeLODs) lowering.RewriteComputeLOD(query.first,query.second);
+    for (auto *call : biasedLODs) lowering.RewriteBiasedLOD(call);
   }
   for (auto *call : rawLoads) BoundRawLoadComponents(dm, call);
   // The native converter elides constant-offset raw/structured buffer bounds
