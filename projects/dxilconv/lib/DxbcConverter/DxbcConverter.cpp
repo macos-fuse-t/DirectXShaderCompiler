@@ -7557,10 +7557,14 @@ void DxbcConverter::LoadOperand(OperandValue &SrcVal,
       pR = &m_pPR->GetCBuffer(RecIdx);
     }
 
-    // Ordinary SM5 relative CB binding indices do not yet have the resource
-    // range synthesized for interface CBs. Fail conversion instead of
-    // dereferencing a null resource in GetCachedHandle.
-    IFTBOOL(pR != nullptr, E_NOTIMPL);
+    // SM 5.0 can index the cbuffer slot itself (cb[r0.x + n][k]) without
+    // interfaces. Like interfaces, read it through the array of all cbuffer
+    // slots; the driver binds the whole legacy surface for it.
+    if (pR == nullptr) {
+      IFTBOOL(!IsSM51Plus(), E_NOTIMPL);
+      InsertInterfacesResourceDecls();
+      pR = m_pClassInstanceCBuffers;
+    }
     const DxilCBuffer &R = *pR;
 
     // Setup cbuffer handle.
@@ -7687,6 +7691,12 @@ void DxbcConverter::LoadOperand(OperandValue &SrcVal,
       unsigned RecIdx = m_SamplerRangeMap[RangeID];
       pR = &m_pPR->GetSampler(RecIdx);
     } else {
+      // A relative sampler index outside interfaces (s[r0.x]) reads the
+      // same arrays of all sampler slots that interfaces use.
+      if (m_pClassInstanceSamplers == nullptr) {
+        IFTBOOL(!IsSM51Plus(), E_NOTIMPL);
+        InsertInterfacesResourceDecls();
+      }
       switch (Inst.OpCode()) {
       case D3D10_SB_OPCODE_SAMPLE_C:
       case D3D10_SB_OPCODE_SAMPLE_C_LZ:
