@@ -228,8 +228,6 @@ ScorpiInspectCoverageTransform(const void *code, size_t size,
     const void *metadata, size_t metadata_size, uint32_t samples,
     uint32_t output_masks[16]);
 
-// Early-depth replay keeps geometric input coverage separate from test results.
-enum { SCORPI_RASTER_REPLAY_EARLY_COVERAGE_OFFSET = 128 * 1024 };
 typedef struct ScorpiRasterReplayParameters {
   uint32_t width, height, coverage_base_element, sample_base;
   int32_t origin_x, origin_y;
@@ -269,19 +267,6 @@ ScorpiCreateRasterReplayPixelShader(const void *code, size_t size,
                                   size_t *binary_size, char *error_message,
                                   size_t error_message_size);
 
-// Forced-sample attachment replay: one selected covered lane writes a per-pixel
-// record to private u1. Each record has a validity word followed by eight uint4
-// target values (132 bytes). The caller clears records, completes every sample
-// group, then composites the records to single-sample attachments in order.
-enum {
-  SCORPI_FORCED_SAMPLE_GENERATED = 1,
-  SCORPI_FORCED_SAMPLE_ALPHA_TO_COVERAGE = 2,
-  // Depth-replay records can also broadcast colour across physical groups.
-  // With tests disabled, an early-depth qualifier has no observable effect.
-  SCORPI_FORCED_SAMPLE_NO_DEPTH_STENCIL = 4,
-  SCORPI_FORCED_SAMPLE_CONSERVATIVE = 8
-};
-
 SCORPI_DXBC_TO_DXIL_EXPORT int ScorpiCreateRasterReplayCaptureVertexShader(
     const void *code, size_t size, uint32_t register_space, void **binary,
     size_t *binary_size, char *error_message, size_t error_message_size);
@@ -296,14 +281,110 @@ enum {
 SCORPI_DXBC_TO_DXIL_EXPORT int
 ScorpiInspectDepthRequirements(const void *code, size_t size, uint32_t *requirements);
 
+// UAV writes and atomics of a pixel shader. ELECTABLE: no write result and
+// no load of a writable resource reaches an output, a discard or non-local
+// memory, so the lowest covered sample of a per-sample execution can perform
+// every effect for the pixel (ScorpiElectPixelEffects). When writes are not
+// electable, reason says why.
+enum {
+  SCORPI_PIXEL_EFFECTS_WRITES = 1,
+  SCORPI_PIXEL_EFFECTS_SAMPLE_FREQUENCY = 2,
+  SCORPI_PIXEL_EFFECTS_ELECTABLE = 4,
+  // [earlydepthstencil]: Metal's sample mask input stays the pre-test
+  // coverage, so the elected sample may be one the early tests rejected.
+  // Electable only when no depth or stencil test can reject samples.
+  SCORPI_PIXEL_EFFECTS_EARLY_TESTS = 8,
+  // Typed texture or typed buffer UAV stores (dropped by Metal under early
+  // tests at MSAA; see SCORPI_ELECT_MULTISAMPLED).
+  SCORPI_PIXEL_EFFECTS_TYPED_STORES = 16,
+};
 SCORPI_DXBC_TO_DXIL_EXPORT int
-ScorpiCreateDepthReplayPixelShader(const void *code, size_t size, uint32_t space,
-    uint32_t samples, uint32_t mask, uint32_t options, void **binary,
-    size_t *binary_size, char *error, size_t error_size);
+ScorpiInspectPixelEffects(const void *code, size_t size, uint32_t *flags,
+    char *reason, size_t reason_size);
+
+// Predicate the UAV writes and atomics of a pixel-frequency shader on the
+// lowest covered sample. output_mask (UINT32_MAX: none) is a partial OM
+// sample mask the shader applies itself, with or without effects: it runs per
+// sample, effects follow the lowest sample of coverage & output_mask
+// (sample-frequency effects follow their own sample's mask bit) and every
+// sample outside the mask is discarded after its effects. *binary stays null
+// when nothing changes.
+// Metal offers no exact single-pass form of two cases; this matches native
+// behavior instead of replaying primitive by primitive:
+// - effects that are not ELECTABLE are still elected: they run once per pixel,
+//   and the other samples see predicated-off write results;
+// - under early tests the coverage is pre-test (SCORPI_PIXEL_EFFECTS_EARLY_TESTS):
+//   when the early tests reject the elected sample, its pixel's effects are lost.
+// SCORPI_ELECT_MULTISAMPLED: the pipeline is multisampled. Metal then drops
+// every typed texture/buffer UAV store of an [earlydepthstencil] function, so
+// such a shader runs with late tests: its ignored depth/stencil exports are
+// removed, and its stores also happen for samples the depth test rejects.
+// SCORPI_ELECT_TRIANGLE_SAMPLES_MASK: the standard-pattern sample count (2, 4
+// or 8) of a draw rasterizing filled triangles. The election then follows
+// the triangle's analytic coverage instead of the fragment's hardware mask,
+// which holds only part of a pixel when Metal splits a clipped primitive into
+// fragments: effects still run once per pixel. Edge samples follow the
+// barycentric planes, not the fill rule. Ignored when the shader already reads
+// barycentrics or inner coverage.
+// SCORPI_ELECT_PRE_PS_COVERAGE: attachment-free rasterization at a forced
+// sample count or under [earlydepthstencil], where D3D counts occlusion over
+// the covered samples before the pixel shader (20.4.6). Discards then only
+// suppress the effects after them, and early tests (with no depth/stencil
+// target they change nothing else) are dropped so that output_mask's
+// discards still remove masked samples from Metal's visibility counters.
+// SCORPI_ELECT_CONSERVATIVE: with SCORPI_ELECT_TRIANGLE_SAMPLES_MASK, the
+// triangles are conservative rows clipped to whole pixels: a touched pixel's
+// coverage is every sample, whose lowest lies in exactly one clipped fragment.
+// The coverage the shader reads (and elects from) is that set ANDed with the
+// OM sample mask in SCORPI_ELECT_COVERAGE_MASK (D3D's input coverage).
+enum {
+  SCORPI_ELECT_MULTISAMPLED = 1,
+  SCORPI_ELECT_PRE_PS_COVERAGE = 2,
+  SCORPI_ELECT_CONSERVATIVE = 4,
+  SCORPI_ELECT_TRIANGLE_SAMPLES_SHIFT = 8,
+  SCORPI_ELECT_TRIANGLE_SAMPLES_MASK = 0xf00,
+  SCORPI_ELECT_COVERAGE_SHIFT = 16,
+  SCORPI_ELECT_COVERAGE_MASK = 0xffff0000u,
+};
 SCORPI_DXBC_TO_DXIL_EXPORT int
-ScorpiCreateForcedSamplePixelShader(const void *code, size_t size,
-    uint32_t register_space, uint32_t sample_count, uint32_t options, void **binary,
-    size_t *binary_size, char *error_message, size_t error_message_size);
+ScorpiElectPixelEffects(const void *code, size_t size, uint32_t output_mask,
+    uint32_t options, void **binary, size_t *binary_size, char *error, size_t error_size);
+
+// Triangles drawn as conservative row spans at one raster sample, for a
+// forced sample count (TIR) with render targets and for 8x/16x with no
+// attachments: one invocation per touched pixel, coverage computed from the
+// original triangle at the standard pattern (2, 4, 8 or 16 samples) and the
+// sample mask. The shader gains inputs the span vertex supplies:
+// SCORPI_CR_EDGES (no perspective: the three screen-linear barycentric planes
+// and NDC depth at the pixel center), SCORPI_CR_GRADX / SCORPI_CR_GRADY
+// (flat: their per-pixel gradients), SCORPI_CR_SNAP 0/1 (flat: the vertices
+// on the 1/256-pixel grid, x2 y2, valid, sample) and SCORPI_CR_PIXEL. Edge
+// samples follow the top-left rule. Pixels with no covered sample are
+// discarded and their UAV writes suppressed; the SV_Coverage input is the
+// computed mask. A sample-frequency shader (requirement PER_SAMPLE) is drawn
+// once per sample, SCORPI_CR_SNAP1.w selecting it: it runs where that sample
+// is covered, with its sample inputs, SV_Position and SV_SampleIndex at that
+// sample. Centroid and EvaluateAttributeAtSample use the standard pattern.
+// COUNT makes the occlusion variant of a shader that can reduce coverage
+// after it runs (requirement POST_PS_COVERAGE: discard or SV_Coverage output
+// without forced early tests): drawn once per sample with no effects, it
+// survives where the shader would keep that sample.
+enum {
+  SCORPI_FORCED_SPAN_DEPTH_CLIP = 1,
+  // Alpha-to-coverage onto the single output sample: alpha >= 0.5 writes.
+  SCORPI_FORCED_SPAN_ALPHA_TO_COVERAGE = 2,
+  // The OM sample mask clears sample 0: no invocation at all.
+  SCORPI_FORCED_SPAN_DISABLED = 4,
+  SCORPI_FORCED_SPAN_COUNT = 8,
+};
+enum {
+  SCORPI_FORCED_SPAN_PER_SAMPLE = 1,
+  SCORPI_FORCED_SPAN_POST_PS_COVERAGE = 2,
+};
+SCORPI_DXBC_TO_DXIL_EXPORT int
+ScorpiCreateForcedSpanPixelShader(const void *code, size_t size, uint32_t samples,
+    uint32_t sample_mask, uint32_t options, void **binary, size_t *binary_size,
+    uint32_t *requirements, char *error, size_t error_size);
 
 // Private tessellation capture linkage. mode 1 rewrites DS outputs to uint4
 // key/payload rows; mode 2 produces the matching ordered capture GS;

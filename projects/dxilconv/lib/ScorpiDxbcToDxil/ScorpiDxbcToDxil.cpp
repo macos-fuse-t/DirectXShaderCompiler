@@ -1762,10 +1762,11 @@ extern "C" int ScorpiCreateLogicOpShader(const void *code, size_t size,
       });
 }
 
+static bool RemoveIgnoredEarlyDepthOutputs(hlsl::DxilModule &dm);
 static int CreateRasterReplayShader(
     const void *code, size_t size, uint32_t register_space,
     uint32_t sample_count, uint32_t sample_mask, void **binary,
-    size_t *binary_size, char *error_message, size_t error_message_size, bool vertex, bool generated = false, bool geometry_link = false, bool attachments = false, uint32_t sample_options = 0, uint32_t *requirements = nullptr, bool pixel_draw_ids = false, bool color_replay = false, bool depth_replay = false, bool capture_vertex = false, bool no_depth_stencil = false) {
+    size_t *binary_size, char *error_message, size_t error_message_size, bool vertex, bool generated = false, bool geometry_link = false, bool attachments = false, uint32_t sample_options = 0, uint32_t *requirements = nullptr, bool pixel_draw_ids = false, bool capture_vertex = false) {
   SetError(error_message, error_message_size, "");
   if (!binary || !binary_size) return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
   *binary = nullptr;
@@ -1786,13 +1787,20 @@ static int CreateRasterReplayShader(
     if (!parsed) throw std::runtime_error("invalid replay shader bitcode");
     auto *dxil = hlsl::DxilModule::TryGetDxilModule(parsed.get().get());
     std::string error;
-    if (dxil && no_depth_stencil) {
+    // Split 8x with a partial OM mask applies it by per-sample discard, which
+    // Metal's early tests, stencil operations and visibility counters precede:
+    // run with late tests (ignored depth exports removed). Depth, stencil and
+    // occlusion follow the mask exactly; UAV effects then also run for
+    // samples the depth test rejects.
+    if (dxil && !vertex && !geometry_link && !pixel_draw_ids && attachments && sample_count == 8 &&
+        (sample_mask & 0xffu) != 0xffu && dxil->m_ShaderFlags.GetForceEarlyDepthStencil()) {
+      RemoveIgnoredEarlyDepthOutputs(*dxil);
       dxil->m_ShaderFlags.SetForceEarlyDepthStencil(false);
       dxil->GetDxilFunctionProps(dxil->GetEntryFunction()).ShaderProps.PS.EarlyDepthStencil = false;
     }
     if (!dxil || !(geometry_link ? scorpi::LowerGeometryPrimitiveId(*dxil, error)
         : (vertex || pixel_draw_ids) ? scorpi::PrepareRasterReplayDrawIds(*dxil, register_space, error)
-        : scorpi::PrepareRasterReplayPixelShader(*dxil, register_space, sample_count, sample_mask, error, generated, attachments, (sample_options & SCORPI_MSAA8_ALPHA_TO_COVERAGE) != 0, requirements, color_replay, depth_replay,
+        : scorpi::PrepareRasterReplayPixelShader(*dxil, register_space, sample_count, sample_mask, error, generated, attachments, (sample_options & SCORPI_MSAA8_ALPHA_TO_COVERAGE) != 0, requirements,
                 (sample_options & SCORPI_MSAA8_CONSERVATIVE_COVERAGE) != 0)))
       throw std::runtime_error(error.empty() ? "missing DXIL module" : error);
     dxil->SetValidatorVersion(1, 8);
@@ -1842,27 +1850,6 @@ extern "C" int ScorpiCreateRasterReplayPixelShader(
       binary_size, error, error_size, false);
 }
 
-extern "C" int ScorpiCreateForcedSamplePixelShader(
-    const void *code, size_t size, uint32_t space, uint32_t samples, uint32_t options,
-    void **binary, size_t *binary_size, char *error, size_t error_size) {
-  if (options & ~(SCORPI_FORCED_SAMPLE_GENERATED | SCORPI_FORCED_SAMPLE_ALPHA_TO_COVERAGE))
-    return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
-  return CreateRasterReplayShader(code, size, space, samples, UINT32_MAX, binary,
-      binary_size, error, error_size, false, (options & SCORPI_FORCED_SAMPLE_GENERATED) != 0,
-      false, false, (options & SCORPI_FORCED_SAMPLE_ALPHA_TO_COVERAGE) != 0, nullptr, false, true);
-}
-
-extern "C" int ScorpiCreateDepthReplayPixelShader(
-    const void *code, size_t size, uint32_t space, uint32_t samples, uint32_t mask, uint32_t options,
-    void **binary, size_t *binary_size, char *error, size_t error_size) {
-  if (options & ~(SCORPI_FORCED_SAMPLE_GENERATED | SCORPI_FORCED_SAMPLE_ALPHA_TO_COVERAGE | SCORPI_FORCED_SAMPLE_NO_DEPTH_STENCIL | SCORPI_FORCED_SAMPLE_CONSERVATIVE))
-    return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
-  return CreateRasterReplayShader(code, size, space, samples, mask, binary,
-      binary_size, error, error_size, false, (options & SCORPI_FORCED_SAMPLE_GENERATED) != 0,
-      false, false, ((options & SCORPI_FORCED_SAMPLE_ALPHA_TO_COVERAGE) ? SCORPI_MSAA8_ALPHA_TO_COVERAGE : 0) |
-          ((options & SCORPI_FORCED_SAMPLE_CONSERVATIVE) ? SCORPI_MSAA8_CONSERVATIVE_COVERAGE : 0), nullptr, false, true, true, false, (options & SCORPI_FORCED_SAMPLE_NO_DEPTH_STENCIL) != 0);
-}
-
 extern "C" int ScorpiInspectDepthRequirements(const void *code, size_t size, uint32_t *requirements) {
   if (!code || !size || !requirements) return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
   *requirements = 0;
@@ -1894,11 +1881,183 @@ extern "C" int ScorpiInspectDepthRequirements(const void *code, size_t size, uin
   } catch (...) { return SCORPI_DXBC_TO_DXIL_CONVERSION_FAILED; }
 }
 
+extern "C" int ScorpiInspectPixelEffects(const void *code, size_t size, uint32_t *flags,
+    char *reason, size_t reason_size) {
+  SetError(reason, reason_size, "");
+  if (!code || !size || !flags) return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
+  *flags = 0;
+  try {
+    using namespace hlsl;
+    DxcMallocScope scope;
+    auto normalized = ConvertToDxilBinary(code, size, nullptr, 0);
+    auto *program = GetDxilProgramHeader(reinterpret_cast<const DxilContainerHeader *>(normalized.data()), DFCC_DXIL);
+    if (!program) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+    llvm::LLVMContext context;
+    auto buffer = llvm::MemoryBuffer::getMemBuffer(llvm::StringRef(GetDxilBitcodeData(program), GetDxilBitcodeSize(program)), "pixel-effects", false);
+    auto parsed = llvm::parseBitcodeFile(buffer->getMemBufferRef(), context);
+    if (!parsed) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+    auto *dm = DxilModule::TryGetDxilModule(parsed.get().get());
+    if (!dm || !dm->GetShaderModel()->IsPS()) return SCORPI_DXBC_TO_DXIL_INVALID_SHADER;
+    std::string why;
+    *flags = scorpi::AnalyzePixelEffects(*dm, nullptr, &why);
+    SetError(reason, reason_size, why.c_str());
+    return SCORPI_DXBC_TO_DXIL_OK;
+  } catch (...) { return SCORPI_DXBC_TO_DXIL_CONVERSION_FAILED; }
+}
+
+static bool RemoveIgnoredEarlyDepthOutputs(hlsl::DxilModule &dm);
+extern "C" int ScorpiElectPixelEffects(const void *code, size_t size, uint32_t output_mask,
+    uint32_t options, void **binary, size_t *binary_size, char *error, size_t error_size) {
+  SetError(error, error_size, "");
+  const uint32_t triangleSamples = (options & SCORPI_ELECT_TRIANGLE_SAMPLES_MASK) >> SCORPI_ELECT_TRIANGLE_SAMPLES_SHIFT;
+  if (!code || !size || !binary || !binary_size ||
+      (options & ~uint32_t(SCORPI_ELECT_MULTISAMPLED | SCORPI_ELECT_PRE_PS_COVERAGE | SCORPI_ELECT_CONSERVATIVE |
+                           SCORPI_ELECT_TRIANGLE_SAMPLES_MASK | SCORPI_ELECT_COVERAGE_MASK)) ||
+      ((options & SCORPI_ELECT_CONSERVATIVE) && !triangleSamples) ||
+      (!(options & SCORPI_ELECT_CONSERVATIVE) && (options & SCORPI_ELECT_COVERAGE_MASK)) ||
+      (triangleSamples && triangleSamples != 2 && triangleSamples != 4 && triangleSamples != 8))
+    return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
+  *binary = nullptr; *binary_size = 0;
+  try {
+    using namespace llvm;
+    using namespace hlsl;
+    DxcMallocScope malloc_scope;
+    auto normalized = ConvertToDxilBinary(code, size, nullptr, 0);
+    auto *container = reinterpret_cast<const DxilContainerHeader *>(normalized.data());
+    if (!IsValidDxilContainer(container, normalized.size()))
+      throw std::runtime_error("invalid pixel-effects shader container");
+    auto *program = GetDxilProgramHeader(container, DFCC_DXIL);
+    if (!program) throw std::runtime_error("missing pixel-effects DXIL program");
+    LLVMContext context;
+    auto source = MemoryBuffer::getMemBuffer(StringRef(GetDxilBitcodeData(program),
+        GetDxilBitcodeSize(program)), "pixel-effects", false);
+    auto parsed = parseBitcodeFile(source->getMemBufferRef(), context);
+    if (!parsed) throw std::runtime_error("invalid pixel-effects bitcode");
+    auto *dm = DxilModule::TryGetDxilModule(parsed.get().get());
+    if (!dm || !dm->GetShaderModel()->IsPS()) throw std::runtime_error("pixel effects require a pixel shader");
+    bool changed = false;
+    std::string why;
+    // Before the election: its own output-mask discards stay.
+    bool preTest = false;
+    if (options & SCORPI_ELECT_PRE_PS_COVERAGE) {
+      scorpi::PreservePixelDiscardWrites(*dm);
+      std::vector<CallInst *> discards;
+      for (auto &block : *dm->GetEntryFunction())
+        for (auto &instruction : block)
+          if (auto *call = dyn_cast<CallInst>(&instruction))
+            if (hlsl::OP::IsDxilOpFuncCallInst(call, DXIL::OpCode::Discard)) discards.push_back(call);
+      for (auto *call : discards) call->eraseFromParent();
+      preTest = !discards.empty();
+      if (dm->m_ShaderFlags.GetForceEarlyDepthStencil()) {
+        dm->m_ShaderFlags.SetForceEarlyDepthStencil(false);
+        dm->GetDxilFunctionProps(dm->GetEntryFunction()).ShaderProps.PS.EarlyDepthStencil = false;
+        preTest = true;
+      }
+    }
+    if (!scorpi::ElectPixelEffects(*dm, output_mask, triangleSamples, why, changed,
+            (options & SCORPI_ELECT_CONSERVATIVE) != 0, options >> SCORPI_ELECT_COVERAGE_SHIFT))
+      throw std::runtime_error(why.empty() ? "pixel effects cannot be elected" : why);
+    changed |= preTest;
+    // A partial OM mask applied by per-sample discard needs late tests (see
+    // CreateRasterReplayShader): masked samples then skip depth, stencil and
+    // occlusion exactly.
+    if (output_mask != UINT32_MAX && dm->m_ShaderFlags.GetForceEarlyDepthStencil()) {
+      RemoveIgnoredEarlyDepthOutputs(*dm);
+      dm->m_ShaderFlags.SetForceEarlyDepthStencil(false);
+      dm->GetDxilFunctionProps(dm->GetEntryFunction()).ShaderProps.PS.EarlyDepthStencil = false;
+      changed = true;
+    }
+    if ((options & SCORPI_ELECT_MULTISAMPLED) && dm->m_ShaderFlags.GetForceEarlyDepthStencil() &&
+        ScorpiHasTypedUavStores(*dm)) {
+      RemoveIgnoredEarlyDepthOutputs(*dm);
+      dm->m_ShaderFlags.SetForceEarlyDepthStencil(false);
+      dm->GetDxilFunctionProps(dm->GetEntryFunction()).ShaderProps.PS.EarlyDepthStencil = false;
+      changed = true;
+    }
+    if (!changed) return SCORPI_DXBC_TO_DXIL_OK;
+    dm->GetSerializedViewIdState().clear();
+    DxilModule::ClearDxilMetadata(*parsed.get()); dm->EmitDxilMetadata();
+    CComPtr<AbstractMemoryStream> bitcode, output;
+    IFT(CreateMemoryStream(DxcGetThreadMallocNoRef(), &bitcode));
+    IFT(CreateMemoryStream(DxcGetThreadMallocNoRef(), &output));
+    { raw_stream_ostream stream(bitcode.p); WriteBitcodeToFile(parsed.get().get(), stream); }
+    SerializeDxilContainerForModule(dm, bitcode, nullptr, output, StringRef(), SerializeDxilFlags::None);
+    auto *result = std::malloc(output->GetPtrSize());
+    if (!result) throw std::runtime_error("pixel-effects output allocation failed");
+    std::memcpy(result, output->GetPtr(), output->GetPtrSize());
+    auto *header = static_cast<DxilContainerHeader *>(result);
+    constexpr uint32_t offset = uint32_t(offsetof(DxilContainerHeader, Version));
+    ComputeHashRetail(static_cast<const uint8_t *>(result) + offset,
+        header->ContainerSizeInBytes - offset, header->Hash.Digest);
+    *binary = result; *binary_size = output->GetPtrSize();
+    return SCORPI_DXBC_TO_DXIL_OK;
+  } catch (const std::exception &exception) {
+    SetError(error, error_size, exception.what()); return SCORPI_DXBC_TO_DXIL_CONVERSION_FAILED;
+  } catch (...) {
+    SetError(error, error_size, "unexpected pixel-effects conversion failure");
+    return SCORPI_DXBC_TO_DXIL_INTERNAL_ERROR;
+  }
+}
+
+extern "C" int ScorpiCreateForcedSpanPixelShader(const void *code, size_t size, uint32_t samples,
+    uint32_t sample_mask, uint32_t options, void **binary, size_t *binary_size,
+    uint32_t *requirements, char *error, size_t error_size) {
+  SetError(error, error_size, "");
+  if (!code || !size || !binary || !binary_size ||
+      (options & ~uint32_t(SCORPI_FORCED_SPAN_DEPTH_CLIP | SCORPI_FORCED_SPAN_ALPHA_TO_COVERAGE |
+                           SCORPI_FORCED_SPAN_DISABLED | SCORPI_FORCED_SPAN_COUNT)))
+    return SCORPI_DXBC_TO_DXIL_INVALID_ARGUMENT;
+  *binary = nullptr; *binary_size = 0;
+  if (requirements) *requirements = 0;
+  try {
+    using namespace llvm;
+    using namespace hlsl;
+    DxcMallocScope malloc_scope;
+    auto normalized = ConvertToDxilBinary(code, size, nullptr, 0);
+    auto *container = reinterpret_cast<const DxilContainerHeader *>(normalized.data());
+    if (!IsValidDxilContainer(container, normalized.size()))
+      throw std::runtime_error("invalid forced span shader container");
+    auto *program = GetDxilProgramHeader(container, DFCC_DXIL);
+    if (!program) throw std::runtime_error("missing forced span DXIL program");
+    LLVMContext context;
+    auto source = MemoryBuffer::getMemBuffer(StringRef(GetDxilBitcodeData(program),
+        GetDxilBitcodeSize(program)), "forced-span", false);
+    auto parsed = parseBitcodeFile(source->getMemBufferRef(), context);
+    if (!parsed) throw std::runtime_error("invalid forced span bitcode");
+    auto *dm = DxilModule::TryGetDxilModule(parsed.get().get());
+    std::string why;
+    if (!dm || !scorpi::PrepareForcedSpanPixelShader(*dm, samples, sample_mask, options, requirements, why))
+      throw std::runtime_error(why.empty() ? "forced span requires a pixel shader" : why);
+    dm->SetValidatorVersion(1, 8);
+    dm->GetSerializedViewIdState().clear();
+    DxilModule::ClearDxilMetadata(*parsed.get()); dm->EmitDxilMetadata();
+    CComPtr<AbstractMemoryStream> bitcode, output;
+    IFT(CreateMemoryStream(DxcGetThreadMallocNoRef(), &bitcode));
+    IFT(CreateMemoryStream(DxcGetThreadMallocNoRef(), &output));
+    { raw_stream_ostream stream(bitcode.p); WriteBitcodeToFile(parsed.get().get(), stream); }
+    SerializeDxilContainerForModule(dm, bitcode, nullptr, output, StringRef(), SerializeDxilFlags::None);
+    auto *result = std::malloc(output->GetPtrSize());
+    if (!result) throw std::runtime_error("forced span output allocation failed");
+    std::memcpy(result, output->GetPtr(), output->GetPtrSize());
+    auto *header = static_cast<DxilContainerHeader *>(result);
+    constexpr uint32_t offset = uint32_t(offsetof(DxilContainerHeader, Version));
+    ComputeHashRetail(static_cast<const uint8_t *>(result) + offset,
+        header->ContainerSizeInBytes - offset, header->Hash.Digest);
+    *binary = result; *binary_size = output->GetPtrSize();
+    return SCORPI_DXBC_TO_DXIL_OK;
+  } catch (const std::exception &exception) {
+    SetError(error, error_size, exception.what()); return SCORPI_DXBC_TO_DXIL_CONVERSION_FAILED;
+  } catch (...) {
+    SetError(error, error_size, "unexpected forced span conversion failure");
+    return SCORPI_DXBC_TO_DXIL_INTERNAL_ERROR;
+  }
+}
+
 extern "C" int ScorpiCreateRasterReplayCaptureVertexShader(
     const void *code, size_t size, uint32_t space, void **binary,
     size_t *binary_size, char *error, size_t error_size) {
   return CreateRasterReplayShader(code,size,space,0,0,binary,binary_size,error,error_size,
-      true,false,false,false,false,nullptr,false,false,false,true);
+      true,false,false,false,false,nullptr,false,true);
 }
 
 extern "C" int ScorpiCreateRasterReplayVertexShader(

@@ -1,4 +1,5 @@
 #include "ScorpiRasterReplay.h"
+#include "ScorpiTypedBuffers.h"
 #include "dxc/DXIL/DxilCBuffer.h"
 #include "dxc/DXIL/DxilModule.h"
 #include "dxc/DXIL/DxilFunctionProps.h"
@@ -9,7 +10,11 @@
 #include "dxc/DXIL/DxilShaderModel.h"
 #include "dxc/DXIL/DxilSignature.h"
 #include "dxc/DXIL/DxilSignatureElement.h"
+#include "llvm/Analysis/PostDominators.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
@@ -21,6 +26,7 @@
 #include <vector>
 
 namespace scorpi {
+static llvm::Value *AnalyticTriangleCoverage(hlsl::DxilModule &dm, llvm::IRBuilder<> &b, unsigned samples);
 static void DemoteDistance(hlsl::DxilSignature &signature,
     hlsl::DXIL::SemanticKind kind, const char *name) {
   using namespace hlsl;
@@ -469,7 +475,7 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
                                     uint32_t registerSpace,
                                     uint32_t sampleCount, uint32_t sampleMask,
                                     std::string &error, bool generated, bool attachments, bool alphaToCoverage,
-                                    uint32_t *requirements, bool colorReplay, bool depthReplay, bool conservative) {
+                                    uint32_t *requirements, bool conservative) {
   using namespace llvm;
   using namespace hlsl;
   auto fail = [&](const char *why) {
@@ -478,7 +484,7 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
   };
   if (!dm.GetShaderModel()->IsPS() || !dm.GetEntryFunction())
     return fail("raster replay requires a pixel shader");
-  if (sampleCount != 1 && sampleCount != 4 && sampleCount != 8 && sampleCount != 16 && !(depthReplay && sampleCount == 2))
+  if (sampleCount != 1 && sampleCount != 4 && sampleCount != 8 && sampleCount != 16)
     return fail("raster replay requires 1, 4, 8 or 16 logical samples");
   sampleMask &= (1u << sampleCount) - 1u;
   unsigned alphaID = UINT32_MAX, alphaRow = 0;
@@ -488,11 +494,11 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
       for (unsigned row = 0; row < e->GetSemanticIndexVec().size(); ++row)
         if (e->GetSemanticIndexVec()[row] == 0) { alphaID = e->GetID(); alphaRow = row; }
   }
-  alphaToCoverage &= (attachments || colorReplay) && alphaID != UINT32_MAX;
+  alphaToCoverage &= attachments && alphaID != UINT32_MAX;
   if (attachments && alphaToCoverage && dm.m_ShaderFlags.GetForceEarlyDepthStencil())
     return fail("8x early-depth/stencil with alpha-to-coverage requires pre-test masking");
-  if (attachments && dm.m_ShaderFlags.GetForceEarlyDepthStencil() && sampleMask != 255)
-    return fail("8x early-depth/stencil with partial OM sample mask requires pre-test masking");
+  // Early tests with a partial OM mask: the per-sample discard of masked
+  // samples follows Metal's early stencil operations (pre-test semantics).
   for (const auto &r : dm.GetCBuffers())
     if (r->GetSpaceID() == registerSpace && r->GetLowerBound() == 0)
       return fail("raster replay cbuffer binding collides with application");
@@ -511,15 +517,26 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
   auto *entry = dm.GetEntryFunction();
   std::vector<CallInst *> originalCalls;
   bool sampleFrequency = false;
-  // No UAVs (including reads) or bindless heaps: batching groups may reorder
-  // otherwise observable effects. Ordinary attachment blending stays ordered
-  // independently within each physical sample group.
-  bool nativeCoverage = attachments && requirements && dm.GetUAVs().empty() &&
-      !dm.m_ShaderFlags.GetResourceDescriptorHeapIndexing();
+  // The two physical sample groups draw in separate passes. UAV accesses of
+  // different invocations have no order in D3D (no ROVs here), so UAVs and
+  // bindless heaps stay native. Writes, SV_Coverage and centroid need the
+  // logical eight-sample coverage: the other group's four bits come from the
+  // primitive's screen-space barycentric planes (exact except for samples
+  // lying on an edge, where the plane test may disagree with the rasterizer).
+  bool nativeCoverage = attachments && requirements;
+  bool needsLogicalCoverage = false, nativeWrites = false;
+  // The analytic planes take Metal's one barycentric input. A shader that
+  // reads barycentrics itself (SV_Barycentrics, AttributeAtVertex) uses each
+  // group's hardware coverage instead (option 1): group 0 elects the effects,
+  // so a pixel covered only by the other group's samples loses them, and
+  // SV_Coverage holds only the group's own samples. Conservative coverage is
+  // every sample and needs no planes.
+  bool groupCoverage = false;
   for (const auto &e : dm.GetInputSignature().GetElements()) {
     sampleFrequency |= e->GetInterpolationMode()->IsAnySample();
-    nativeCoverage &= (conservative || !e->GetInterpolationMode()->IsAnyCentroid()) &&
-        (conservative || e->GetKind() != DXIL::SemanticKind::Coverage);
+    if (!conservative && (e->GetInterpolationMode()->IsAnyCentroid() ||
+        e->GetKind() == DXIL::SemanticKind::Coverage)) needsLogicalCoverage = true;
+    if (e->GetKind() == DXIL::SemanticKind::Barycentrics) groupCoverage = !conservative;
   }
   for (auto &block : *entry)
     for (auto &inst : block) {
@@ -540,18 +557,17 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
         return fail("raster replay encountered a nonconstant DXIL opcode");
       auto op = static_cast<OpCode>(opcode->getZExtValue());
       sampleFrequency |= op == OpCode::SampleIndex;
-      nativeCoverage &= (conservative || op != OpCode::Coverage) && op != OpCode::InnerCoverage &&
-          (conservative || op != OpCode::EvalCentroid) && !IsWrite(op);
+      groupCoverage |= !conservative && (op == OpCode::InnerCoverage || op == OpCode::AttributeAtVertex);
+      if (!conservative && (op == OpCode::Coverage || op == OpCode::EvalCentroid)) needsLogicalCoverage = true;
+      if (IsWrite(op)) nativeWrites = true;
       originalCalls.push_back(call);
     }
 
-  if (colorReplay && sampleFrequency && !depthReplay)
-    return fail("forced-sample attachment replay requires a pixel-frequency shader");
   auto &ctx = entry->getContext();
   // Pixel-frequency UAV values cannot be independently recomputed for each
   // physical sample group. Until result broadcast is available, reject those
   // attachment shaders rather than duplicate effects or shade with dummy values.
-  if (attachments && !sampleFrequency)
+  if (attachments && !sampleFrequency && !nativeCoverage)
     for (auto *call : originalCalls)
       if (IsWrite(static_cast<OpCode>(cast<ConstantInt>(call->getArgOperand(0))->getZExtValue())))
         return fail("8x attachment replay requires pixel-frequency UAV result broadcast");
@@ -560,24 +576,6 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
   auto *i32 = Type::getInt32Ty(ctx);
   auto *f32 = Type::getFloatTy(ctx);
   IRBuilder<> b(&*entry->getEntryBlock().getFirstInsertionPt());
-  std::vector<AllocaInst *> colorValues;
-  unsigned depthID = UINT32_MAX, stencilID = UINT32_MAX;
-  auto *depthValue = depthReplay ? b.CreateAlloca(f32, nullptr, "replay.depth") : nullptr;
-  if (depthValue) b.CreateStore(ConstantFP::get(f32, 0), depthValue);
-  auto *stencilValue = depthReplay ? b.CreateAlloca(i32, nullptr, "replay.stencil") : nullptr;
-  if (stencilValue) b.CreateStore(b.getInt32(0), stencilValue);
-  if (colorReplay) {
-    for (unsigned i = 0; i < 32; ++i)
-      colorValues.push_back(b.CreateAlloca(i32, nullptr, "replay.color"));
-    for (const auto &e : dm.GetOutputSignature().GetElements()) {
-      if (depthReplay && e->IsAnyDepth()) depthID = e->GetID();
-      // Without depth replay there is no depth/stencil attachment (forced
-      // sample count), so the reference has nothing to affect.
-      else if (e->GetKind() == DXIL::SemanticKind::StencilRef) stencilID = depthReplay ? e->GetID() : UINT32_MAX;
-      else if (e->GetKind() != DXIL::SemanticKind::Target && e->GetKind() != DXIL::SemanticKind::Coverage)
-        return fail("color replay cannot export this system value");
-    }
-  }
   auto *alpha = alphaToCoverage ? b.CreateAlloca(f32, nullptr, "scorpi.alpha") : nullptr;
   if (alpha) b.CreateStore(ConstantFP::get(f32, 1.0), alpha);
   auto opCall = [&](OpCode op, Type *type, std::vector<Value *> args) {
@@ -677,23 +675,6 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
     positionID = dm.GetInputSignature().AppendElement(std::move(position));
     ++nextRow;
   }
-  Value *renderLayer = b.getInt32(0), *viewportIndex = b.getInt32(0);
-  if (depthReplay) {
-    auto systemIndex = [&](DXIL::SemanticKind kind, const char *name) {
-      unsigned id = UINT32_MAX;
-      for (const auto &e : dm.GetInputSignature().GetElements())
-        if (e->GetKind() == kind) id = e->GetID();
-      if (id == UINT32_MAX) {
-        auto element = std::make_unique<DxilSignatureElement>(DXIL::SigPointKind::PSIn);
-        element->Initialize(name,CompType::getU32(),DXIL::InterpolationMode::Constant,1,1,nextRow++,0);
-        element->AppendSemanticIndex(0);element->SetKind(kind);
-        id=dm.GetInputSignature().AppendElement(std::move(element));
-      }
-      return opCall(OpCode::LoadInput,i32,{b.getInt32(id),b.getInt32(0),b.getInt8(0),UndefValue::get(i32)});
-    };
-    renderLayer=systemIndex(DXIL::SemanticKind::RenderTargetArrayIndex,"SV_RenderTargetArrayIndex");
-    viewportIndex=systemIndex(DXIL::SemanticKind::ViewPortArrayIndex,"SV_ViewportArrayIndex");
-  }
   if (generated || nativeCoverage) {
     if (rasterPrimitiveID == UINT32_MAX) {
       auto element = std::make_unique<DxilSignatureElement>(DXIL::SigPointKind::PSIn);
@@ -724,32 +705,41 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
       b.CreateAnd(b.CreateICmpULT(x, width), b.CreateICmpULT(y, height));
   auto *element =
       b.CreateAdd(baseElement, b.CreateAdd(b.CreateMul(y, width), x));
-  Value *rasterDepth = nullptr, *rasterDx = nullptr, *rasterDy = nullptr;
-  if (depthReplay) {
-    rasterDepth = opCall(OpCode::LoadInput, f32,
-        {b.getInt32(positionID), b.getInt32(0), b.getInt8(2), UndefValue::get(i32)});
-    rasterDx = opCall(OpCode::DerivCoarseX, f32, {rasterDepth});
-    rasterDy = opCall(OpCode::DerivCoarseY, f32, {rasterDepth});
-  }
   // Helper lanes outside the viewport read a safe element and remain inactive.
   auto *address = b.CreateMul(b.CreateSelect(inBounds, element, baseElement),
                               b.getInt32(4));
   Value *coverage = b.getInt32(255);
+  Value *nativeElected = nullptr;
   if (!nativeCoverage) {
     auto *loaded = opCall(OpCode::BufferLoad, i32,
                           {coverageHandle, address, UndefValue::get(i32)});
     coverage = b.CreateSelect(inBounds, b.CreateExtractValue(loaded, 0), b.getInt32(0));
+  } else if (sampleCount == 8 && (needsLogicalCoverage || (nativeWrites && !sampleFrequency))) {
+    // All eight samples tested against the primitive's barycentric planes at
+    // the pixel center (pixel-frequency inputs stay at the center in
+    // per-sample invocations). Not the hardware mask: AGX splits large
+    // clipped primitives into fragments with disjoint coverage of one pixel
+    // (measured: 0x7 and 0x8 for one fully covered pixel).
+    // Conservative coverage is every sample of a touched pixel.
+    if (conservative) coverage = b.getInt32(255);
+    else if (groupCoverage) coverage = b.CreateShl(opCall(OpCode::Coverage, i32, {}), sampleBase);
+    else {
+      coverage = AnalyticTriangleCoverage(dm, b, 8);
+      ++nextRow;
+    }
+    if (nativeWrites && !sampleFrequency) {
+      // Effects run once per pixel: the lowest logical covered sample's
+      // invocation performs them, in whichever group holds it.
+      auto *masked = b.CreateAnd(coverage, b.getInt32(sampleMask));
+      auto *lowest = b.CreateAnd(masked, b.CreateNeg(masked));
+      auto *invocation = b.CreateShl(b.getInt32(1), b.CreateAdd(opCall(OpCode::SampleIndex, i32, {}), sampleBase));
+      nativeElected = b.CreateICmpEQ(invocation, lowest);
+      if (groupCoverage) nativeElected = b.CreateAnd(nativeElected, b.CreateICmpEQ(sampleBase, b.getInt32(0)));
+    }
   }
   auto *maskedCoverage = b.CreateAnd(coverage, b.getInt32(sampleMask));
   const bool earlyDepth = dm.m_ShaderFlags.GetForceEarlyDepthStencil();
   Value *executionCoverage = maskedCoverage;
-  if (depthReplay && earlyDepth) {
-    auto *passed = opCall(OpCode::BufferLoad, i32,
-        {coverageHandle, b.CreateAdd(address,
-            b.getInt32(SCORPI_RASTER_REPLAY_EARLY_COVERAGE_OFFSET)),
-         UndefValue::get(i32)});
-    executionCoverage = b.CreateAnd(maskedCoverage, b.CreateExtractValue(passed, 0));
-  }
   // Attachment queries use native visibility slots. Pure pixel-frequency
   // shaders must stay pixel-frequency (in particular SV_Position stays at
   // the pixel center); only sample-frequency shaders require SampleIndex.
@@ -757,12 +747,18 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
   if (!attachments || sampleFrequency) nativeSample = opCall(OpCode::SampleIndex, i32, {});
   auto *sample = b.CreateAdd(nativeSample, sampleBase);
   auto *bit = b.CreateShl(b.getInt32(1), sample);
-  auto *active =
+  Value *active =
       b.CreateICmpNE(b.CreateAnd(executionCoverage, bit), b.getInt32(0));
   if (!sampleFrequency) {
     auto *firstBit = b.CreateAnd(executionCoverage, b.CreateNeg(executionCoverage));
     active = b.CreateAnd(active, b.CreateICmpEQ(bit, firstBit));
   }
+  // Native groups: the hardware runs only covered samples; a sample-frequency
+  // invocation performs its own effects unless the OM mask excludes its
+  // logical sample, a pixel-frequency one the elected.
+  if (nativeCoverage && sampleCount == 8)
+    active = nativeElected ? nativeElected : sampleFrequency
+        ? b.CreateICmpNE(b.CreateAnd(bit, b.getInt32(sampleMask)), b.getInt32(0)) : active;
   auto *alive = b.CreateAlloca(b.getInt1Ty(), nullptr, "replay.alive");
   b.CreateStore(active, alive);
   auto *outputCoverage = b.CreateAlloca(i32, nullptr, "replay.outputCoverage");
@@ -831,40 +827,37 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
   for (auto *call : originalCalls) {
     auto op = static_cast<OpCode>(
         cast<ConstantInt>(call->getArgOperand(0))->getZExtValue());
-    bool centroidLoad = false, primitiveLoad = false, centerLoad = false, positionLoad = false;
+    bool centroidLoad = false, primitiveLoad = false;
     if (op == OpCode::LoadInput) {
       auto *id = dyn_cast<ConstantInt>(call->getArgOperand(1));
       if (id)
         for (const auto &e : dm.GetInputSignature().GetElements())
           if (e->GetID() == id->getZExtValue()) {
             centroidLoad = e->GetInterpolationMode()->IsAnyCentroid();
-            centerLoad = colorReplay && !centroidLoad && !e->GetInterpolationMode()->IsAnySample() && e->GetKind() == DXIL::SemanticKind::Arbitrary &&
-                e->GetInterpolationMode()->GetKind() != DXIL::InterpolationMode::Constant;
-            positionLoad = colorReplay && !sampleFrequency && e->GetKind() == DXIL::SemanticKind::Position;
             primitiveLoad = e->GetKind() == DXIL::SemanticKind::PrimitiveID;
           }
     }
-    if ((attachments || colorReplay) && op == OpCode::RenderTargetGetSampleCount) {
-      call->replaceAllUsesWith(b.getInt32(colorReplay && !depthReplay ? 1 : sampleCount));
+    if (attachments && op == OpCode::RenderTargetGetSampleCount) {
+      call->replaceAllUsesWith(b.getInt32(sampleCount));
       call->eraseFromParent();
-    } else if ((attachments || colorReplay) && op == OpCode::RenderTargetGetSamplePosition) {
+    } else if (attachments && op == OpCode::RenderTargetGetSamplePosition) {
       IRBuilder<> at(call);
       Value *position = UndefValue::get(call->getType());
       for (unsigned axis=0; axis<2; ++axis)
         position = at.CreateInsertValue(position,
-            at.CreateFMul(at.CreateSIToFP(colorReplay && !depthReplay ? at.getInt32(0) : offsetAtSample(at,call->getArgOperand(1),axis),f32),
+            at.CreateFMul(at.CreateSIToFP(offsetAtSample(at,call->getArgOperand(1),axis),f32),
                 ConstantFP::get(f32,1.0/16)),axis);
       call->replaceAllUsesWith(position);
       call->eraseFromParent();
     } else if (op == OpCode::EvalSampleIndex || op == OpCode::EvalCentroid ||
-        centroidLoad || centerLoad) {
+        centroidLoad) {
       IRBuilder<> at(call);
       auto *ox = op == OpCode::EvalSampleIndex
                      ? offsetAtSample(at, call->getArgOperand(4), 0)
-                     : centerLoad ? b.getInt32(0) : centroidOffset[0];
+                     : centroidOffset[0];
       auto *oy = op == OpCode::EvalSampleIndex
                      ? offsetAtSample(at, call->getArgOperand(4), 1)
-                     : centerLoad ? b.getInt32(0) : centroidOffset[1];
+                     : centroidOffset[1];
       auto *value = at.CreateCall(
           ops->GetOpFunc(OpCode::EvalSnapped, call->getType()),
           {at.getInt32(static_cast<unsigned>(OpCode::EvalSnapped)),
@@ -872,20 +865,6 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
            call->getArgOperand(3), ox, oy});
       call->replaceAllUsesWith(value);
       call->eraseFromParent();
-    } else if (positionLoad) {
-      auto *component = dyn_cast<ConstantInt>(call->getArgOperand(3));
-      if (!component) return fail("dynamic position component in forced-sample replay");
-      // Metal keeps position Z/W at pixel frequency even when SampleIndex
-      // selects the replay lane. Only XY needs an explicit pixel center.
-      if (component->getZExtValue() < 2) {
-        std::vector<Use *> users;
-        for (auto &use : call->uses()) users.push_back(&use);
-        IRBuilder<> at(call->getNextNode());
-        auto *floor = at.CreateCall(ops->GetOpFunc(OpCode::Round_ni, f32),
-            {at.getInt32(unsigned(OpCode::Round_ni)), call});
-        auto *value = at.CreateFAdd(floor, ConstantFP::get(f32, 0.5));
-        for (auto *use : users) use->set(value);
-      }
     } else if (op == OpCode::PrimitiveID || primitiveLoad) {
       call->replaceAllUsesWith(primitiveID);
       call->eraseFromParent();
@@ -916,35 +895,6 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
             IRBuilder<> at(call);
             at.CreateStore(call->getArgOperand(4), outputCoverage);
           }
-      if (colorReplay) {
-        auto *id = dyn_cast<ConstantInt>(call->getArgOperand(1));
-        auto *row = dyn_cast<ConstantInt>(call->getArgOperand(2));
-        auto *column = dyn_cast<ConstantInt>(call->getArgOperand(3));
-        if (!id || !row || !column) return fail("dynamic output in forced-sample replay");
-        if (depthReplay && id->getZExtValue() == depthID) {
-          IRBuilder<> at(call);
-          at.CreateStore(call->getArgOperand(4), depthValue);
-        }
-        if (id->getZExtValue() == stencilID) {
-          IRBuilder<> at(call);
-          at.CreateStore(call->getArgOperand(4), stencilValue);
-        }
-        for (const auto &e : dm.GetOutputSignature().GetElements())
-          if (e->GetID() == id->getZExtValue() && e->GetKind() == DXIL::SemanticKind::Target) {
-            if (row->getZExtValue() >= e->GetSemanticIndexVec().size() || column->getZExtValue() >= 4)
-              return fail("invalid forced-sample output signature");
-            unsigned target = e->GetSemanticIndexVec()[row->getZExtValue()];
-            if (target >= 8) return fail("forced-sample target index exceeds eight");
-            IRBuilder<> at(call);
-            Value *value = call->getArgOperand(4);
-            if (value->getType()->isHalfTy()) value = at.CreateFPExt(value, f32);
-            if (value->getType()->isFloatTy()) value = at.CreateBitCast(value, i32);
-            if (value->getType()->isIntegerTy(16)) value = e->GetCompType().IsSIntTy()
-                ? at.CreateSExt(value, i32) : at.CreateZExt(value, i32);
-            if (value->getType() != i32) return fail("unsupported forced-sample output type");
-            at.CreateStore(value, colorValues[target*4+column->getZExtValue()]);
-          }
-      }
       // This variant is used only with no color or depth/stencil attachments.
       // Outputs are discarded, but computations leading to them (including
       // UAV side effects) remain subject to the normal replay predicates.
@@ -954,52 +904,7 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
       PredicateWrite(call, at.CreateLoad(alive));
     }
   }
-  if (colorReplay) {
-    std::vector<ReturnInst *> returns;
-    for (auto &block : *entry)
-      if (auto *ret = dyn_cast<ReturnInst>(block.getTerminator())) returns.push_back(ret);
-    for (auto *ret : returns) {
-      IRBuilder<> at(ret);
-      Value *finalCoverage = depthReplay ? at.CreateAnd(at.CreateLoad(outputCoverage), executionCoverage) : at.getInt32(1);
-      auto *valid = at.CreateAnd(at.CreateLoad(alive),
-          at.CreateICmpNE(depthReplay ? finalCoverage : at.CreateAnd(at.CreateLoad(outputCoverage), at.getInt32(1)), at.getInt32(0)));
-      // A forced-sample RTV has one output sample. Use a monotonic half-alpha
-      // threshold, after PS effects/discard; explicit SV_Coverage disables A2C.
-      if (alpha) {
-        if (depthReplay) {
-          const unsigned order[8] = {0,4,2,6,1,5,3,7};
-          Value *mask = at.getInt32(0);
-          for (unsigned rank = 0; rank < sampleCount; ++rank) {
-            const unsigned sample = sampleCount == 8 ? order[rank] : sampleCount == 4 ? (rank % 2) * 2 + rank / 2 : rank;
-            mask = at.CreateOr(mask, at.CreateSelect(
-                at.CreateFCmpOGE(at.CreateLoad(alpha), ConstantFP::get(f32, (rank + .5) / sampleCount)),
-                at.getInt32(1u << sample), at.getInt32(0)));
-          }
-          finalCoverage = at.CreateAnd(finalCoverage, mask);
-        } else valid = at.CreateAnd(valid,
-            at.CreateFCmpOGE(at.CreateLoad(alpha), ConstantFP::get(f32, 0.5)));
-      }
-      auto *record = depthReplay && sampleFrequency ? at.CreateAdd(at.CreateMul(element, at.getInt32(sampleCount)), sample) : element;
-      auto *base = at.CreateMul(record, at.getInt32(depthReplay ? 160 : 132));
-      auto store = [&](unsigned offset, Value *v0, Value *v1, Value *v2, Value *v3, unsigned mask) {
-        auto *write = at.CreateCall(ops->GetOpFunc(OpCode::BufferStore, i32),
-            {at.getInt32(unsigned(OpCode::BufferStore)), visibilityHandle,
-             at.CreateAdd(base, at.getInt32(offset)), UndefValue::get(i32),
-             v0, v1, v2, v3, at.getInt8(mask)});
-        PredicateWrite(write, valid);
-        at.SetInsertPoint(ret);
-      };
-      for (unsigned target = 0; target < 8; ++target)
-        store(4+target*16, at.CreateLoad(colorValues[target*4]), at.CreateLoad(colorValues[target*4+1]),
-            at.CreateLoad(colorValues[target*4+2]), at.CreateLoad(colorValues[target*4+3]), 15);
-      if (depthReplay)
-        store(132, at.CreateBitCast(rasterDepth, i32), at.CreateBitCast(rasterDx, i32),
-              at.CreateBitCast(rasterDy, i32), at.CreateBitCast(at.CreateLoad(depthValue), i32), 15);
-      if (depthReplay)
-        store(148, renderLayer, viewportIndex, at.CreateLoad(stencilValue), UndefValue::get(i32), 7);
-      store(0, finalCoverage, UndefValue::get(i32), UndefValue::get(i32), UndefValue::get(i32), 1);
-    }
-  } else if (!attachments && earlyDepth) {
+  if (!attachments && earlyDepth) {
     // Insert before original shader work, so neither discard nor output
     // coverage can reduce a FORCE_EARLY_DEPTH_STENCIL query.
     IRBuilder<> at(queryStart);
@@ -1051,19 +956,24 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
       auto *mask = at.CreateLShr(logicalMask, sampleBase);
       at.CreateCall(ops->GetOpFunc(OpCode::StoreOutput, i32),
           {at.getInt32(unsigned(OpCode::StoreOutput)),at.getInt32(coverageID),at.getInt32(0),at.getInt8(0),mask});
+      if (sampleMask != (1u << sampleCount) - 1u) {
+        // Metal leaves a masked sample's stencil operations in place once the
+        // function writes device memory or exports depth; a per-sample discard
+        // drops them. After the effects, which follow their own election.
+        auto *sample = at.CreateAdd(at.CreateCall(ops->GetOpFunc(OpCode::SampleIndex, i32),
+                                                  {at.getInt32(unsigned(OpCode::SampleIndex))}),
+                                    sampleBase);
+        auto *inMask = at.CreateICmpNE(at.CreateAnd(at.CreateLShr(at.getInt32(sampleMask), sample), at.getInt32(1)),
+                                       at.getInt32(0));
+        at.CreateCall(ops->GetOpFunc(OpCode::Discard, Type::getVoidTy(entry->getContext())),
+                      {at.getInt32(unsigned(OpCode::Discard)), at.CreateNot(inMask)});
+      }
     }
   } else dm.GetOutputSignature().ClearElements();
-  if (depthReplay) {
-    dm.m_ShaderFlags.SetForceEarlyDepthStencil(false);
-    dm.GetDxilFunctionProps(entry).ShaderProps.PS.EarlyDepthStencil = false;
-  }
   DominatorTree dominators;
   dominators.recalculate(*entry);
   PromoteMemToReg({alive, outputCoverage}, dominators);
   if (alpha) PromoteMemToReg({alpha}, dominators);
-  if (!colorValues.empty()) PromoteMemToReg(colorValues, dominators);
-  if (depthValue) PromoteMemToReg({depthValue}, dominators);
-  if (stencilValue) PromoteMemToReg({stencilValue}, dominators);
   dm.CollectShaderFlagsForModule();
   // DXIL rejects declarations left behind after replacing an intrinsic.
   for (auto it = module->begin(); it != module->end();) {
@@ -1443,6 +1353,681 @@ bool LowerPackedBlending(hlsl::DxilModule &dm, uint32_t space,
     }
   }
   dm.CollectShaderFlagsForModule();
+  return true;
+}
+
+namespace {
+using namespace llvm;
+using hlsl::DXIL::OpCode;
+
+bool IsPixelEffect(OpCode op) {
+  return IsWrite(op) || op == OpCode::RawBufferVectorStore;
+}
+
+OpCode DxilOpOf(const CallInst *call) {
+  if (!call || !call->getCalledFunction() || !call->getNumArgOperands() ||
+      !call->getCalledFunction()->getName().startswith("dx.op."))
+    return OpCode::NumOpCodes;
+  auto *opcode = dyn_cast<ConstantInt>(call->getArgOperand(0));
+  return opcode ? static_cast<OpCode>(opcode->getZExtValue()) : OpCode::NumOpCodes;
+}
+
+// True only when every source of the handle is provably an SRV or CBV: their
+// contents cannot change during the draw, so all samples of a pixel read the
+// same data. UAVs, heap handles and anything not traced can observe the
+// elected invocation's writes.
+bool ReadOnlyHandle(Value *handle, unsigned depth = 0) {
+  if (depth > 16) return false;
+  if (auto *phi = dyn_cast<PHINode>(handle)) {
+    for (auto &incoming : phi->incoming_values())
+      if (!ReadOnlyHandle(incoming, depth + 1)) return false;
+    return true;
+  }
+  if (auto *select = dyn_cast<SelectInst>(handle))
+    return ReadOnlyHandle(select->getTrueValue(), depth + 1) &&
+        ReadOnlyHandle(select->getFalseValue(), depth + 1);
+  auto *call = dyn_cast<CallInst>(handle);
+  const auto readOnly = [](uint64_t cls) {
+    return cls == uint64_t(hlsl::DXIL::ResourceClass::SRV) ||
+        cls == uint64_t(hlsl::DXIL::ResourceClass::CBuffer);
+  };
+  switch (DxilOpOf(call)) {
+  case OpCode::CreateHandle: {
+    auto *cls = dyn_cast<ConstantInt>(call->getArgOperand(1));
+    return cls && readOnly(cls->getZExtValue());
+  }
+  case OpCode::CreateHandleFromBinding: {
+    auto *binding = dyn_cast<ConstantStruct>(call->getArgOperand(1));
+    auto *cls = binding && binding->getNumOperands() == 4 ?
+        dyn_cast<ConstantInt>(binding->getOperand(3)) : nullptr;
+    return cls && readOnly(cls->getZExtValue());
+  }
+  case OpCode::AnnotateHandle:
+    return ReadOnlyHandle(call->getArgOperand(1), depth + 1);
+  default:
+    return false;
+  }
+}
+
+bool ResourceLoad(OpCode op) {
+  return op == OpCode::BufferLoad || op == OpCode::RawBufferLoad ||
+      op == OpCode::TextureLoad || op == OpCode::RawBufferVectorLoad;
+}
+
+Value *UnderlyingPointer(Value *pointer) {
+  for (unsigned depth = 0; depth < 64; ++depth) {
+    if (auto *gep = dyn_cast<GEPOperator>(pointer)) pointer = gep->getPointerOperand();
+    else if (auto *cast = dyn_cast<BitCastOperator>(pointer)) pointer = cast->getOperand(0);
+    else break;
+  }
+  return pointer;
+}
+} // namespace
+
+uint32_t AnalyzePixelEffects(hlsl::DxilModule &dm, std::vector<llvm::CallInst *> *effects,
+                             std::string *reason) {
+  using namespace hlsl;
+  uint32_t flags = 0;
+  const auto refuse = [&](const char *why) {
+    if (reason) *reason = why;
+    return flags & ~uint32_t(SCORPI_PIXEL_EFFECTS_ELECTABLE);
+  };
+  if (!dm.GetShaderModel()->IsPS() || !dm.GetEntryFunction()) return 0;
+  auto *entry = dm.GetEntryFunction();
+  if (dm.m_ShaderFlags.GetForceEarlyDepthStencil()) flags |= SCORPI_PIXEL_EFFECTS_EARLY_TESTS;
+  if (ScorpiHasTypedUavStores(dm)) flags |= SCORPI_PIXEL_EFFECTS_TYPED_STORES;
+  for (const auto &e : dm.GetInputSignature().GetElements())
+    if (e->GetInterpolationMode()->IsAnySample()) flags |= SCORPI_PIXEL_EFFECTS_SAMPLE_FREQUENCY;
+  std::vector<CallInst *> writes;
+  bool unknownCalls = false;
+  for (auto &block : *entry)
+    for (auto &instruction : block) {
+      auto *call = dyn_cast<CallInst>(&instruction);
+      if (!call) continue;
+      auto *function = call->getCalledFunction();
+      if (!function || (!function->isDeclaration() && !function->isIntrinsic())) {
+        if (call->mayWriteToMemory() || call->mayReadFromMemory()) unknownCalls = true;
+        continue;
+      }
+      const auto op = DxilOpOf(call);
+      if (op == OpCode::SampleIndex) flags |= SCORPI_PIXEL_EFFECTS_SAMPLE_FREQUENCY;
+      if (IsPixelEffect(op)) writes.push_back(call);
+    }
+  if (writes.empty()) return flags;
+  flags |= SCORPI_PIXEL_EFFECTS_WRITES | SCORPI_PIXEL_EFFECTS_ELECTABLE;
+  // Every write, refused or not: a partial output mask predicates
+  // sample-frequency effects on their own sample's bit (ElectPixelEffects).
+  if (effects) *effects = writes;
+  // Sample-frequency effects already run once per sample, as D3D specifies.
+  if (flags & SCORPI_PIXEL_EFFECTS_SAMPLE_FREQUENCY) return refuse("sample-frequency shader");
+  if (unknownCalls) return refuse("pixel shader calls a non-inlined function");
+
+  // Values that can differ between the elected sample and the others: write
+  // results (zero where the write is predicated off) and loads of resources
+  // the elected invocation may have written. Elected execution is exact only
+  // if none of them reaches an output, a discard or a non-local store, through
+  // data, local memory or control flow.
+  SmallPtrSet<Value *, 64> tainted;
+  SmallPtrSet<Value *, 8> taintedMemory;
+  SmallPtrSet<BasicBlock *, 16> taintedBlocks;
+  SmallPtrSet<Instruction *, 8> taintedBranches;
+  PostDominatorTree postDominators;
+  postDominators.runOnFunction(*entry);
+  for (auto *write : writes)
+    if (!write->getType()->isVoidTy()) tainted.insert(write);
+  for (auto &block : *entry)
+    for (auto &instruction : block) {
+      auto *call = dyn_cast<CallInst>(&instruction);
+      const auto op = DxilOpOf(call);
+      if (ResourceLoad(op) && !ReadOnlyHandle(call->getArgOperand(1))) tainted.insert(call);
+    }
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (auto &block : *entry) {
+      const bool blockTainted = taintedBlocks.count(&block) != 0;
+      for (auto &instruction : block) {
+        auto *value = &instruction;
+        if (auto *load = dyn_cast<LoadInst>(value)) {
+          if (taintedMemory.count(UnderlyingPointer(load->getPointerOperand())) && tainted.insert(load).second)
+            changed = true;
+        }
+        if (auto *store = dyn_cast<StoreInst>(value)) {
+          if (blockTainted || tainted.count(store->getValueOperand()) || tainted.count(store->getPointerOperand())) {
+            auto *base = UnderlyingPointer(store->getPointerOperand());
+            if (!isa<AllocaInst>(base)) return refuse("a per-sample value reaches non-local memory");
+            if (taintedMemory.insert(base).second) changed = true;
+          }
+          continue;
+        }
+        if (auto *phi = dyn_cast<PHINode>(value)) {
+          for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i)
+            if ((tainted.count(phi->getIncomingValue(i)) || taintedBlocks.count(phi->getIncomingBlock(i))) &&
+                tainted.insert(phi).second) changed = true;
+          continue;
+        }
+        if (!tainted.count(value))
+          for (auto &operand : value->operands())
+            if (tainted.count(operand.get())) {
+              tainted.insert(value); changed = true; break;
+            }
+        // A branch on a per-sample value makes the blocks it controls, up to
+        // its immediate post-dominator, per-sample.
+        Value *condition = nullptr;
+        if (auto *branch = dyn_cast<BranchInst>(value)) {
+          if (branch->isConditional()) condition = branch->getCondition();
+        } else if (auto *sw = dyn_cast<SwitchInst>(value)) condition = sw->getCondition();
+        if ((condition && tainted.count(condition)) || (blockTainted && condition)) {
+          if (!taintedBranches.insert(value).second) continue;
+          changed = true;
+          auto *node = postDominators.getNode(&block);
+          auto *join = node && node->getIDom() ? node->getIDom()->getBlock() : nullptr;
+          std::vector<BasicBlock *> pending;
+          for (auto *successor : successors(&block)) pending.push_back(successor);
+          while (!pending.empty()) {
+            auto *next = pending.back(); pending.pop_back();
+            if (next == join || !taintedBlocks.insert(next).second) continue;
+            for (auto *successor : successors(next)) pending.push_back(successor);
+          }
+        }
+      }
+    }
+  }
+  for (auto &block : *entry)
+    for (auto &instruction : block) {
+      auto *call = dyn_cast<CallInst>(&instruction);
+      const auto op = DxilOpOf(call);
+      const bool inTaintedBlock = taintedBlocks.count(&block) != 0;
+      if (op == OpCode::StoreOutput &&
+          (inTaintedBlock || tainted.count(call->getArgOperand(4)) || tainted.count(call->getArgOperand(2))))
+        return refuse("a per-sample value reaches a pixel output");
+      if (op == OpCode::Discard && (inTaintedBlock || tainted.count(call->getArgOperand(1))))
+        return refuse("a per-sample value decides a discard");
+      if (isa<ReturnInst>(&instruction) && inTaintedBlock)
+        return refuse("a per-sample branch reaches the shader exit");
+    }
+  if (effects) *effects = std::move(writes);
+  return flags;
+}
+
+// D3D's standard sample positions in 1/16 pixel from the center.
+static const int8_t *StandardSamplePattern(unsigned samples) {
+  static const int8_t pattern2[2][2] = {{4, 4}, {-4, -4}};
+  static const int8_t pattern4[4][2] = {{-2, -6}, {6, -2}, {-6, 2}, {2, 6}};
+  static const int8_t pattern8[8][2] = {{1, -3}, {-1, 3}, {5, 1}, {-3, -5}, {-5, 5}, {-7, -1}, {3, 7}, {7, -7}};
+  static const int8_t pattern16[16][2] = {{1, 1}, {-1, -3}, {-3, 2}, {4, -1}, {-5, -2}, {2, 5}, {5, 3}, {3, -5},
+      {-2, 6}, {0, -7}, {-4, -6}, {-6, 4}, {-8, 0}, {7, -4}, {6, 7}, {-7, -8}};
+  return samples == 2 ? &pattern2[0][0] : samples == 4 ? &pattern4[0][0] : samples == 8 ? &pattern8[0][0]
+      : samples == 16 ? &pattern16[0][0] : nullptr;
+}
+
+// Whether a pixel shader can take an appended SV_Barycentrics input for
+// AnalyticTriangleCoverage.
+static bool AnalyticCoverageAvailable(hlsl::DxilModule &dm) {
+  using namespace hlsl;
+  for (auto &e : dm.GetInputSignature().GetElements())
+    if (e->GetKind() == DXIL::SemanticKind::Barycentrics || e->GetKind() == DXIL::SemanticKind::InnerCoverage)
+      return false;
+  for (auto &function : dm.GetModule()->functions())
+    for (auto *user : function.users())
+      if (auto *call = dyn_cast<CallInst>(user))
+        if (DxilOpOf(call) == DXIL::OpCode::AttributeAtVertex || DxilOpOf(call) == DXIL::OpCode::InnerCoverage)
+          return false;
+  return true;
+}
+
+// The pixel's logical coverage by the triangle being shaded: every standard
+// sample position tested against the barycentric planes, evaluated at the
+// pixel center (pixel-frequency inputs stay at the center in Metal's
+// per-sample invocations) with fine derivatives. Not the hardware mask: AGX
+// splits large clipped primitives into fragments with disjoint coverage of one
+// pixel (measured: 0x7 and 0x8 for one fully covered pixel), and each
+// fragment's mask holds only its part. Edge samples follow the planes, not the
+// rasterizer's fill rule. Emitted at b's insertion point.
+static Value *AnalyticTriangleCoverage(hlsl::DxilModule &dm, IRBuilder<> &b, unsigned samples) {
+  using namespace hlsl;
+  using OpCode = DXIL::OpCode;
+  auto *ops = dm.GetOP();
+  auto *f32 = b.getFloatTy();
+  auto *i32 = b.getInt32Ty();
+  unsigned nextRow = 0;
+  for (auto &e : dm.GetInputSignature().GetElements())
+    if (e->IsAllocated()) nextRow = std::max(nextRow, unsigned(e->GetStartRow()) + e->GetRows());
+  auto element = std::make_unique<DxilSignatureElement>(DXIL::SigPointKind::PSIn);
+  element->Initialize("SV_Barycentrics", CompType::getF32(),
+                      DXIL::InterpolationMode::LinearNoperspective, 1, 3, nextRow, 0);
+  element->AppendSemanticIndex(0); element->SetKind(DXIL::SemanticKind::Barycentrics);
+  const unsigned baryID = dm.GetInputSignature().AppendElement(std::move(element));
+  auto opCall = [&](OpCode op, std::vector<Value *> args) {
+    args.insert(args.begin(), b.getInt32(unsigned(op)));
+    return b.CreateCall(ops->GetOpFunc(op, f32), args);
+  };
+  Value *bary[3], *dx[3], *dy[3];
+  for (unsigned c = 0; c < 3; ++c) {
+    bary[c] = opCall(OpCode::LoadInput, {b.getInt32(baryID), b.getInt32(0), b.getInt8(c), UndefValue::get(i32)});
+    dx[c] = opCall(OpCode::DerivFineX, {bary[c]});
+    dy[c] = opCall(OpCode::DerivFineY, {bary[c]});
+  }
+  const int8_t *pattern = StandardSamplePattern(samples);
+  Value *coverage = b.getInt32(0);
+  for (unsigned i = 0; i < samples; ++i) {
+    Value *inside = b.getTrue();
+    for (unsigned c = 0; c < 3; ++c) {
+      auto *v = b.CreateFAdd(bary[c], b.CreateFMul(dx[c], ConstantFP::get(f32, pattern[2 * i] / 16.0)));
+      v = b.CreateFAdd(v, b.CreateFMul(dy[c], ConstantFP::get(f32, pattern[2 * i + 1] / 16.0)));
+      inside = b.CreateAnd(inside, b.CreateFCmpOGE(v, ConstantFP::get(f32, 0.0)));
+    }
+    coverage = b.CreateOr(coverage, b.CreateSelect(inside, b.getInt32(1u << i), b.getInt32(0)));
+  }
+  return coverage;
+}
+
+bool PrepareForcedSpanPixelShader(hlsl::DxilModule &dm, unsigned samples, uint32_t sampleMask, uint32_t options,
+                                  uint32_t *requirements, std::string &error) {
+  using namespace hlsl;
+  auto fail = [&](const char *why) { error = why; return false; };
+  const int8_t *pattern = StandardSamplePattern(samples);
+  if (!dm.GetShaderModel()->IsPS() || !dm.GetEntryFunction() || !pattern)
+    return fail("forced span coverage requires a pixel shader and a standard pattern");
+  const uint32_t allSamples = (1u << samples) - 1;
+  sampleMask &= allSamples;
+  const bool count = options & SCORPI_FORCED_SPAN_COUNT;
+  unsigned nextRow = 0;
+  bool perSample = false;
+  for (auto &e : dm.GetInputSignature().GetElements()) {
+    if (e->GetKind() == DXIL::SemanticKind::SampleIndex ||
+        (e->GetInterpolationMode() && e->GetInterpolationMode()->IsAnySample()))
+      perSample = true;
+    if (!std::strncmp(e->GetName(), "SCORPI_CR_", 10)) return fail("forced span input collides with application");
+    if (e->IsAllocated()) nextRow = std::max(nextRow, unsigned(e->GetStartRow()) + e->GetRows());
+  }
+  auto *entry = dm.GetEntryFunction();
+  // The application's DXIL calls, before any are added.
+  std::vector<CallInst *> calls;
+  bool discards = false;
+  for (auto &block : *entry)
+    for (auto &inst : block)
+      if (auto *call = dyn_cast<CallInst>(&inst)) {
+        auto *function = call->getCalledFunction();
+        if (!function || !function->getName().startswith("dx.op.")) {
+          if (!function || !function->isDeclaration())
+            return fail("forced span requires inlined pixel-shader functions");
+          continue;
+        }
+        const auto op = DxilOpOf(call);
+        perSample |= op == OpCode::SampleIndex;
+        discards |= op == OpCode::Discard;
+        calls.push_back(call);
+      }
+  if (nextRow + 6 > 32) return fail("forced span inputs exceed the input rows");
+  // EDGES/GRADX/GRADY: float planes. SNAP 0/1: the vertices snapped to the
+  // 1/256-pixel grid (x0 y0 x1 y1, x2 y2 valid), flat. PIXEL: the pixel
+  // center in target coordinates.
+  unsigned ids[6];
+  const struct { const char *name; unsigned index, cols; bool integer; DXIL::InterpolationMode mode; } inputs[6] = {
+      {"SCORPI_CR_EDGES", 0, 4, false, DXIL::InterpolationMode::LinearNoperspective},
+      {"SCORPI_CR_GRADX", 0, 4, false, DXIL::InterpolationMode::Constant},
+      {"SCORPI_CR_GRADY", 0, 4, false, DXIL::InterpolationMode::Constant},
+      {"SCORPI_CR_SNAP", 0, 4, true, DXIL::InterpolationMode::Constant},
+      {"SCORPI_CR_SNAP", 1, 4, true, DXIL::InterpolationMode::Constant},
+      {"SCORPI_CR_PIXEL", 0, 2, false, DXIL::InterpolationMode::LinearNoperspective}};
+  for (unsigned i = 0; i < 6; ++i) {
+    auto element = std::make_unique<DxilSignatureElement>(DXIL::SigPointKind::PSIn);
+    element->Initialize(inputs[i].name, inputs[i].integer ? CompType::getI32() : CompType::getF32(),
+        inputs[i].mode, 1, inputs[i].cols, nextRow + i, 0);
+    element->AppendSemanticIndex(inputs[i].index); element->SetKind(DXIL::SemanticKind::Arbitrary);
+    element->SetUsageMask((1u << inputs[i].cols) - 1);
+    ids[i] = dm.GetInputSignature().AppendElement(std::move(element));
+  }
+  IRBuilder<> b(&*entry->getEntryBlock().getFirstInsertionPt());
+  auto *ops = dm.GetOP();
+  auto *f32 = b.getFloatTy();
+  auto *i32 = b.getInt32Ty();
+  Value *in[3][4];
+  for (unsigned i = 0; i < 3; ++i)
+    for (unsigned c = 0; c < 4; ++c)
+      in[i][c] = b.CreateCall(ops->GetOpFunc(OpCode::LoadInput, f32),
+          {b.getInt32(unsigned(OpCode::LoadInput)), b.getInt32(ids[i]), b.getInt32(0), b.getInt8(c), UndefValue::get(i32)});
+  auto *zero = ConstantFP::get(f32, 0.0);
+  // Top-left rule: a sample exactly on an edge is covered when the edge is a
+  // left edge (the plane rises to the right) or a top edge (horizontal,
+  // rising downward).
+  Value *topLeft[3];
+  for (unsigned c = 0; c < 3; ++c)
+    topLeft[c] = b.CreateOr(b.CreateFCmpOGT(in[1][c], zero),
+        b.CreateAnd(b.CreateFCmpOEQ(in[1][c], zero), b.CreateFCmpOGT(in[2][c], zero)));
+  // Exact edges, as D3D rasterizes: snapped vertices, 64-bit edge functions
+  // at each sample of the 1/256 grid, the top-left rule for ties. The float
+  // planes stand in when a vertex is behind the eye or off the fixed-point
+  // range (SNAP valid 0).
+  auto *i64 = b.getInt64Ty();
+  Value *snap[8];
+  for (unsigned c = 0; c < 8; ++c)
+    snap[c] = b.CreateCall(ops->GetOpFunc(OpCode::LoadInput, i32),
+        {b.getInt32(unsigned(OpCode::LoadInput)), b.getInt32(ids[3 + c / 4]), b.getInt32(0), b.getInt8(c % 4),
+         UndefValue::get(i32)});
+  auto *exactValid = b.CreateICmpNE(snap[6], b.getInt32(0));
+  Value *pixel[2];
+  for (unsigned c = 0; c < 2; ++c) {
+    auto *center = b.CreateCall(ops->GetOpFunc(OpCode::LoadInput, f32),
+        {b.getInt32(unsigned(OpCode::LoadInput)), b.getInt32(ids[5]), b.getInt32(0), b.getInt8(c), UndefValue::get(i32)});
+    auto *floor = b.CreateCall(ops->GetOpFunc(OpCode::Round_ni, f32), {b.getInt32(unsigned(OpCode::Round_ni)), center});
+    pixel[c] = b.CreateAdd(b.CreateMul(b.CreateFPToSI(floor, i32), b.getInt32(256)), b.getInt32(128));
+  }
+  auto wide = [&](Value *v) { return b.CreateSExt(v, i64); };
+  Value *vx[3] = {wide(snap[0]), wide(snap[2]), wide(snap[4])}, *vy[3] = {wide(snap[1]), wide(snap[3]), wide(snap[5])};
+  Value *ex[3], *ey[3];
+  for (unsigned i = 0; i < 3; ++i) {
+    const unsigned j = (i + 1) % 3, k = (i + 2) % 3;
+    ex[i] = b.CreateSub(vx[k], vx[j]);
+    ey[i] = b.CreateSub(vy[k], vy[j]);
+  }
+  auto *area = b.CreateSub(b.CreateMul(ex[0], b.CreateSub(vy[0], vy[1])), b.CreateMul(ey[0], b.CreateSub(vx[0], vx[1])));
+  auto *negative = b.CreateICmpSLT(area, b.getInt64(0));
+  auto *nonDegenerate = b.CreateICmpNE(area, b.getInt64(0));
+  Value *exactTopLeft[3];
+  for (unsigned i = 0; i < 3; ++i) {
+    // Inside is positive after orientation; dE/dx = -ey, dE/dy = ex.
+    auto *gx = b.CreateSelect(negative, ey[i], b.CreateNeg(ey[i]));
+    auto *gy = b.CreateSelect(negative, b.CreateNeg(ex[i]), ex[i]);
+    exactTopLeft[i] = b.CreateOr(b.CreateICmpSGT(gx, b.getInt64(0)),
+        b.CreateAnd(b.CreateICmpEQ(gx, b.getInt64(0)), b.CreateICmpSGT(gy, b.getInt64(0))));
+  }
+  // SNAP1.z 2: a point, its 1x1 square about vertex 0 (left and top edges
+  // inclusive). 3: an aliased line from vertex 0 to vertex 1, lighting every
+  // sample of a pixel whose diamond (|x| + |y| < 1/2 about the center) it
+  // exits: it crosses the diamond and does not end inside it.
+  auto *isPoint = b.CreateICmpEQ(snap[6], b.getInt32(2));
+  auto *isLine = b.CreateICmpEQ(snap[6], b.getInt32(3));
+  Value *lineLit;
+  {
+    auto local = [&](Value *v, unsigned axis) {
+      return b.CreateSIToFP(b.CreateSub(v, wide(pixel[axis])), f32);
+    };
+    auto *ax = local(vx[0], 0), *ay = local(vy[0], 1), *bx = local(vx[1], 0), *by = local(vy[1], 1);
+    auto *au = b.CreateFAdd(ax, ay), *av = b.CreateFSub(ax, ay);
+    auto *bu = b.CreateFAdd(bx, by), *bv = b.CreateFSub(bx, by);
+    auto *du = b.CreateFSub(bu, au), *dv = b.CreateFSub(bv, av);
+    auto *half = ConstantFP::get(f32, 128.0), *zero32 = ConstantFP::get(f32, 0.0);
+    Value *lo = zero32, *hi = ConstantFP::get(f32, 1.0), *crossing = b.getTrue();
+    // Each p t < q over t in [0, 1] (Liang-Barsky, strict).
+    Value *constraints[4][2] = {{du, b.CreateFSub(half, au)}, {b.CreateFNeg(du), b.CreateFAdd(half, au)},
+                                {dv, b.CreateFSub(half, av)}, {b.CreateFNeg(dv), b.CreateFAdd(half, av)}};
+    for (auto &c : constraints) {
+      auto *ratio = b.CreateFDiv(c[1], c[0]);
+      auto *positive = b.CreateFCmpOGT(c[0], zero32), *negative = b.CreateFCmpOLT(c[0], zero32);
+      hi = b.CreateSelect(b.CreateAnd(positive, b.CreateFCmpOLT(ratio, hi)), ratio, hi);
+      lo = b.CreateSelect(b.CreateAnd(negative, b.CreateFCmpOGT(ratio, lo)), ratio, lo);
+      crossing = b.CreateAnd(crossing, b.CreateOr(b.CreateNot(b.CreateFCmpOEQ(c[0], zero32)), b.CreateFCmpOGT(c[1], zero32)));
+    }
+    crossing = b.CreateAnd(crossing, b.CreateFCmpOLT(lo, hi));
+    auto inside = [&](Value *v) {
+      return b.CreateAnd(b.CreateFCmpOLT(v, half), b.CreateFCmpOGT(v, ConstantFP::get(f32, -128.0)));
+    };
+    lineLit = b.CreateAnd(crossing, b.CreateNot(b.CreateAnd(inside(bu), inside(bv))));
+  }
+  Value *coverage = b.getInt32(0);
+  for (unsigned s = 0; s < samples; ++s) {
+    auto *ox = ConstantFP::get(f32, pattern[2 * s] / 16.0), *oy = ConstantFP::get(f32, pattern[2 * s + 1] / 16.0);
+    Value *inside = b.getTrue(), *depth = b.getTrue();
+    for (unsigned c = 0; c < 4; ++c) {
+      if (c == 3 && !(options & SCORPI_FORCED_SPAN_DEPTH_CLIP)) break;
+      auto *v = b.CreateFAdd(b.CreateFAdd(in[0][c], b.CreateFMul(in[1][c], ox)), b.CreateFMul(in[2][c], oy));
+      if (c == 3) depth = b.CreateAnd(b.CreateFCmpOGE(v, zero), b.CreateFCmpOLE(v, ConstantFP::get(f32, 1.0)));
+      else inside = b.CreateAnd(inside,
+          b.CreateOr(b.CreateFCmpOGT(v, zero), b.CreateAnd(b.CreateFCmpOEQ(v, zero), topLeft[c])));
+    }
+    auto *sx = wide(b.CreateAdd(pixel[0], b.getInt32(pattern[2 * s] * 16)));
+    auto *sy = wide(b.CreateAdd(pixel[1], b.getInt32(pattern[2 * s + 1] * 16)));
+    Value *exact = nonDegenerate;
+    for (unsigned i = 0; i < 3; ++i) {
+      const unsigned j = (i + 1) % 3;
+      auto *e = b.CreateSub(b.CreateMul(ex[i], b.CreateSub(sy, vy[j])), b.CreateMul(ey[i], b.CreateSub(sx, vx[j])));
+      e = b.CreateSelect(negative, b.CreateNeg(e), e);
+      exact = b.CreateAnd(exact, b.CreateOr(b.CreateICmpSGT(e, b.getInt64(0)),
+          b.CreateAnd(b.CreateICmpEQ(e, b.getInt64(0)), exactTopLeft[i])));
+    }
+    auto *pointCovered = b.CreateAnd(
+        b.CreateAnd(b.CreateICmpSGE(sx, b.CreateSub(vx[0], b.getInt64(128))), b.CreateICmpSLT(sx, b.CreateAdd(vx[0], b.getInt64(128)))),
+        b.CreateAnd(b.CreateICmpSGE(sy, b.CreateSub(vy[0], b.getInt64(128))), b.CreateICmpSLT(sy, b.CreateAdd(vy[0], b.getInt64(128)))));
+    exact = b.CreateSelect(isPoint, pointCovered, b.CreateSelect(isLine, lineLit, exact));
+    inside = b.CreateAnd(b.CreateSelect(exactValid, exact, inside), depth);
+    coverage = b.CreateOr(coverage, b.CreateSelect(inside, b.getInt32(1u << s), b.getInt32(0)));
+  }
+  dm.m_ShaderFlags.SetInt64Ops(true);
+  coverage = b.CreateAnd(coverage, b.getInt32(sampleMask));
+  // SNAP1.w: the sample of a per-sample (or count) draw.
+  auto *sample = snap[7];
+  auto *sampleBit = b.CreateShl(b.getInt32(1), sample);
+  auto *sampleCovered = b.CreateICmpNE(b.CreateAnd(coverage, sampleBit), b.getInt32(0));
+  Value *active = (options & SCORPI_FORCED_SPAN_DISABLED) ? b.getFalse()
+      : perSample || count ? sampleCovered : b.CreateICmpNE(coverage, b.getInt32(0));
+  b.CreateCall(ops->GetOpFunc(OpCode::Discard, b.getVoidTy()),
+      {b.getInt32(unsigned(OpCode::Discard)), b.CreateNot(active)});
+  bool coverageOutput = false;
+  unsigned alphaID = UINT32_MAX, alphaRow = 0, coverageID = UINT32_MAX;
+  for (const auto &e : dm.GetOutputSignature().GetElements()) {
+    if (e->GetKind() == DXIL::SemanticKind::Coverage) { coverageOutput = true; coverageID = e->GetID(); }
+    if (e->GetKind() == DXIL::SemanticKind::Target && e->GetCols() == 4)
+      for (unsigned row = 0; row < e->GetSemanticIndexVec().size(); ++row)
+        if (e->GetSemanticIndexVec()[row] == 0) { alphaID = e->GetID(); alphaRow = row; }
+  }
+  const bool early = dm.m_ShaderFlags.GetForceEarlyDepthStencil();
+  if (requirements)
+    *requirements = (perSample ? SCORPI_FORCED_SPAN_PER_SAMPLE : 0u) |
+        ((discards || coverageOutput) && !early ? SCORPI_FORCED_SPAN_POST_PS_COVERAGE : 0u);
+  if (count && early) return fail("forced span occlusion under early tests is pre-PS");
+  // Offsets in sixteenths of a pixel about its center, as EvalSnapped takes.
+  auto offsetOf = [&](IRBuilder<> &at, Value *index, unsigned axis) {
+    Value *offset = at.getInt32(0);
+    for (unsigned i = 0; i < samples; ++i)
+      offset = at.CreateSelect(at.CreateICmpEQ(index, at.getInt32(i)),
+          at.getInt32(uint32_t(int32_t(pattern[2 * i + axis]))), offset);
+    return offset;
+  };
+  // Centroid: the lowest covered sample, the center when all or none are
+  // covered; a per-sample invocation's own sample.
+  Value *centroid[2];
+  {
+    Value *lowest = b.getInt32(0);
+    for (unsigned i = samples; i > 0; --i)
+      lowest = b.CreateSelect(b.CreateICmpNE(b.CreateAnd(coverage, b.getInt32(1u << (i - 1))), b.getInt32(0)),
+          b.getInt32(i - 1), lowest);
+    auto *center = b.CreateOr(b.CreateICmpEQ(coverage, b.getInt32(0)),
+        b.CreateICmpEQ(coverage, b.getInt32(allSamples)));
+    for (unsigned axis = 0; axis < 2; ++axis)
+      centroid[axis] = perSample ? offsetOf(b, sample, axis)
+          : b.CreateSelect(center, b.getInt32(0), offsetOf(b, lowest, axis));
+  }
+  Value *sampleOffset[2] = {offsetOf(b, sample, 0), offsetOf(b, sample, 1)};
+  std::vector<CallInst *> alphaStores;
+  auto *outputCoverage = count && coverageOutput ? b.CreateAlloca(i32, nullptr, "scorpi.coverage") : nullptr;
+  if (outputCoverage) b.CreateStore(b.getInt32(UINT32_MAX), outputCoverage);
+  auto snapped = [&](CallInst *call, Value *ox, Value *oy) {
+    IRBuilder<> at(call);
+    auto *value = at.CreateCall(ops->GetOpFunc(OpCode::EvalSnapped, call->getType()),
+        {at.getInt32(unsigned(OpCode::EvalSnapped)), call->getArgOperand(1), call->getArgOperand(2),
+         call->getArgOperand(3), ox, oy});
+    call->replaceAllUsesWith(value);
+    call->eraseFromParent();
+  };
+  for (auto *call : calls) {
+    const auto op = DxilOpOf(call);
+    if (op == OpCode::StoreOutput && alphaID != UINT32_MAX)
+      if (auto *id = dyn_cast<ConstantInt>(call->getArgOperand(1)))
+        if (auto *row = dyn_cast<ConstantInt>(call->getArgOperand(2)))
+          if (auto *column = dyn_cast<ConstantInt>(call->getArgOperand(3)))
+            if (id->getZExtValue() == alphaID && row->getZExtValue() == alphaRow && column->getZExtValue() == 3)
+              alphaStores.push_back(call);
+    if (op == OpCode::Coverage) {
+      call->replaceAllUsesWith(perSample ? b.CreateAnd(coverage, sampleBit) : coverage);
+      call->eraseFromParent();
+    } else if (op == OpCode::SampleIndex) {
+      call->replaceAllUsesWith(sample);
+      call->eraseFromParent();
+    } else if (IsWrite(op)) {
+      PredicateWrite(call, count ? b.getFalse() : active);
+    } else if (op == OpCode::EvalSampleIndex) {
+      IRBuilder<> at(call);
+      auto *index = call->getArgOperand(4);
+      snapped(call, offsetOf(at, index, 0), offsetOf(at, index, 1));
+    } else if (op == OpCode::EvalCentroid) {
+      snapped(call, centroid[0], centroid[1]);
+    } else if (op == OpCode::LoadInput) {
+      auto *id = dyn_cast<ConstantInt>(call->getArgOperand(1));
+      if (!id) return fail("forced span requires constant input IDs");
+      const DxilSignatureElement *element = nullptr;
+      for (const auto &e : dm.GetInputSignature().GetElements())
+        if (e->GetID() == id->getZExtValue()) element = e.get();
+      if (!element || !element->GetInterpolationMode()) continue;
+      const auto *mode = element->GetInterpolationMode();
+      if (element->GetKind() == DXIL::SemanticKind::Position) {
+        // The span raster is one sample: XY is the pixel center.
+        if (!perSample || !mode->IsAnySample()) continue;
+        auto *component = dyn_cast<ConstantInt>(call->getArgOperand(3));
+        if (!component) return fail("forced span requires constant position components");
+        if (component->getZExtValue() >= 2) continue;
+        std::vector<Use *> users;
+        for (auto &use : call->uses()) users.push_back(&use);
+        IRBuilder<> at(call->getNextNode());
+        auto *value = at.CreateFAdd(call, at.CreateFMul(at.CreateSIToFP(sampleOffset[component->getZExtValue()], f32),
+            ConstantFP::get(f32, 1.0 / 16)));
+        for (auto *use : users) use->set(value);
+      } else if (element->GetKind() == DXIL::SemanticKind::Arbitrary &&
+                 mode->GetKind() != DXIL::InterpolationMode::Constant) {
+        if (mode->IsAnySample()) snapped(call, sampleOffset[0], sampleOffset[1]);
+        else if (mode->IsAnyCentroid()) snapped(call, centroid[0], centroid[1]);
+      }
+    } else if (op == OpCode::StoreOutput && outputCoverage) {
+      if (auto *id = dyn_cast<ConstantInt>(call->getArgOperand(1)))
+        if (id->getZExtValue() == coverageID) {
+          IRBuilder<> at(call);
+          at.CreateStore(call->getArgOperand(4), outputCoverage);
+        }
+    }
+  }
+  if (outputCoverage) {
+    // The occlusion variant keeps a sample the shader's SV_Coverage keeps.
+    std::vector<ReturnInst *> returns;
+    for (auto &block : *entry)
+      if (auto *ret = dyn_cast<ReturnInst>(block.getTerminator())) returns.push_back(ret);
+    for (auto *ret : returns) {
+      IRBuilder<> at(ret);
+      at.CreateCall(ops->GetOpFunc(OpCode::Discard, at.getVoidTy()),
+          {at.getInt32(unsigned(OpCode::Discard)),
+           at.CreateICmpEQ(at.CreateAnd(at.CreateLoad(outputCoverage), sampleBit), at.getInt32(0))});
+    }
+  }
+  if ((options & SCORPI_FORCED_SPAN_ALPHA_TO_COVERAGE) && !coverageOutput && !alphaStores.empty()) {
+    if (!alphaStores[0]->getArgOperand(4)->getType()->isFloatingPointTy())
+      return fail("forced-sample alpha-to-coverage requires floating-point target alpha");
+    IRBuilder<> init(&*entry->getEntryBlock().getFirstInsertionPt());
+    auto *alpha = init.CreateAlloca(f32, nullptr, "scorpi.alpha");
+    init.CreateStore(ConstantFP::get(f32, 1.0), alpha);
+    for (auto *call : alphaStores) {
+      IRBuilder<> at(call);
+      Value *value = call->getArgOperand(4);
+      if (!value->getType()->isFloatTy()) value = at.CreateFPExt(value, f32);
+      at.CreateStore(value, alpha);
+    }
+    std::vector<ReturnInst *> returns;
+    for (auto &block : *entry)
+      if (auto *ret = dyn_cast<ReturnInst>(block.getTerminator())) returns.push_back(ret);
+    // NaN alpha covers nothing.
+    for (auto *ret : returns) {
+      IRBuilder<> at(ret);
+      at.CreateCall(ops->GetOpFunc(OpCode::Discard, at.getVoidTy()),
+          {at.getInt32(unsigned(OpCode::Discard)),
+           at.CreateNot(at.CreateFCmpOGE(at.CreateLoad(alpha), ConstantFP::get(f32, 0.5)))});
+    }
+  }
+  return true;
+}
+
+bool ElectPixelEffects(hlsl::DxilModule &dm, uint32_t outputMask, unsigned triangleSamples, std::string &error,
+                       bool &changed, bool conservative, uint32_t conservativeMask) {
+  using namespace hlsl;
+  changed = false;
+  std::vector<CallInst *> effects;
+  std::string reason;
+  const uint32_t flags = AnalyzePixelEffects(dm, &effects, &reason);
+  const bool masked = outputMask != UINT32_MAX;
+  const bool sampleFrequency = (flags & SCORPI_PIXEL_EFFECTS_SAMPLE_FREQUENCY) != 0;
+  const bool writes = (flags & SCORPI_PIXEL_EFFECTS_WRITES) != 0;
+  if (!masked && (!writes || sampleFrequency))
+    return true;
+  // Not ELECTABLE (a write result or written resource reaches an output) is
+  // still elected: Metal has no way to share the elected invocation's results
+  // with the pixel's other sample invocations in one pass. Effects run once.
+  (void)reason;
+  // Metal runs a fragment function with device-memory effects once per
+  // covered sample; D3D runs a pixel-frequency shader once per pixel. Every
+  // sample invocation sees pixel-center inputs, so they compute identical
+  // values. The lowest sample of the raster coverage performs the effects,
+  // once per pixel and fragment. Under early depth or stencil tests the mask
+  // stays pre-test, so the elected sample's invocation may never run
+  // (SCORPI_PIXEL_EFFECTS_EARLY_TESTS); Metal has no post-test coverage.
+  // Metal splits some clipped primitives into fragments with disjoint
+  // coverage of one pixel. For triangles (triangleSamples: the standard
+  // pattern's count, 0 otherwise) the election follows the analytic coverage,
+  // whose lowest sample lies in exactly one fragment; other primitives elect
+  // once per fragment.
+  // Conservative rows cover whole pixels: their coverage is every sample.
+  if (triangleSamples && !conservative &&
+      (!StandardSamplePattern(triangleSamples) || !AnalyticCoverageAvailable(dm)))
+    triangleSamples = 0;
+  auto *entry = dm.GetEntryFunction();
+  IRBuilder<> b(&*entry->getEntryBlock().getFirstInsertionPt());
+  auto *ops = dm.GetOP();
+  auto *i32 = b.getInt32Ty();
+  auto opCall = [&](OpCode op, std::vector<Value *> args) {
+    args.insert(args.begin(), b.getInt32(unsigned(op)));
+    return b.CreateCall(ops->GetOpFunc(op, i32), args);
+  };
+  auto *sample = opCall(OpCode::SampleIndex, {});
+  // A partial OM sample mask: Metal applies an output sample mask to stencil
+  // operations only when the function neither writes device memory nor
+  // exports depth, while a per-sample discard drops every operation of its
+  // sample. Effects never come from a masked sample, so its discard follows
+  // them; FirstbitLo of an empty mask is -1 and elects no sample.
+  Value *inMask = nullptr;
+  if (masked)
+    inMask = b.CreateICmpNE(b.CreateAnd(b.CreateLShr(b.getInt32(outputMask), sample), b.getInt32(1)),
+        b.getInt32(0), "scorpi.output.sample");
+  Value *elected = inMask;
+  // A pixel-frequency shader's own SV_Coverage reads see the whole pixel's
+  // coverage too, as D3D's single invocation does, not one split fragment's
+  // part (at sample frequency D3D reports the invocation's own sample).
+  Value *analytic = nullptr;
+  if (triangleSamples && !sampleFrequency) {
+    std::vector<CallInst *> reads;
+    for (auto &block : *entry)
+      for (auto &instruction : block)
+        if (auto *call = dyn_cast<CallInst>(&instruction))
+          if (DxilOpOf(call) == OpCode::Coverage) reads.push_back(call);
+    if (!reads.empty() || (writes && !sampleFrequency))
+      analytic = conservative ? static_cast<Value *>(b.getInt32(((1u << triangleSamples) - 1) & conservativeMask))
+                              : AnalyticTriangleCoverage(dm, b, triangleSamples);
+    for (auto *call : reads) { call->replaceAllUsesWith(analytic); call->eraseFromParent(); }
+  }
+  if (writes && !sampleFrequency) {
+    Value *coverage = analytic ? analytic : opCall(OpCode::Coverage, {});
+    if (masked) coverage = b.CreateAnd(coverage, b.getInt32(outputMask));
+    auto *first = opCall(OpCode::FirstbitLo, {coverage});
+    elected = b.CreateICmpEQ(sample, first, "scorpi.elected.sample");
+  }
+  for (auto *effect : effects) PredicateWrite(effect, elected);
+  if (masked) {
+    std::vector<ReturnInst *> returns;
+    for (auto &block : *entry)
+      if (auto *ret = dyn_cast<ReturnInst>(block.getTerminator())) returns.push_back(ret);
+    auto *discard = ops->GetOpFunc(OpCode::Discard, Type::getVoidTy(entry->getContext()));
+    for (auto *ret : returns) {
+      IRBuilder<> end(ret);
+      end.CreateCall(discard, {end.getInt32(unsigned(OpCode::Discard)), end.CreateNot(inMask)});
+    }
+  }
+  dm.CollectShaderFlagsForModule();
+  changed = true;
   return true;
 }
 
