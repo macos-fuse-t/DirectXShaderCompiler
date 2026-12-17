@@ -26,7 +26,8 @@
 #include <vector>
 
 namespace scorpi {
-static llvm::Value *AnalyticTriangleCoverage(hlsl::DxilModule &dm, llvm::IRBuilder<> &b, unsigned samples);
+static llvm::Value *AnalyticTriangleCoverage(hlsl::DxilModule &dm, llvm::IRBuilder<> &b, unsigned samples,
+                                             bool passPositions);
 static void DemoteDistance(hlsl::DxilSignature &signature,
     hlsl::DXIL::SemanticKind kind, const char *name) {
   using namespace hlsl;
@@ -724,7 +725,9 @@ bool PrepareRasterReplayPixelShader(hlsl::DxilModule &dm,
     if (conservative) coverage = b.getInt32(255);
     else if (groupCoverage) coverage = b.CreateShl(opCall(OpCode::Coverage, i32, {}), sampleBase);
     else {
-      coverage = AnalyticTriangleCoverage(dm, b, 8);
+      // The 8x split renders two 4x groups: Metal's positions there are the
+      // groups', not D3D's 8x pattern, so this keeps the standard pattern.
+      coverage = AnalyticTriangleCoverage(dm, b, 8, false);
       ++nextRow;
     }
     if (nativeWrites && !sampleFrequency) {
@@ -1560,12 +1563,17 @@ static const int8_t *StandardSamplePattern(unsigned samples) {
       : samples == 16 ? &pattern16[0][0] : nullptr;
 }
 
-// Whether a pixel shader can take an appended SV_Barycentrics input for
-// AnalyticTriangleCoverage.
+// Whether a pixel shader can take the appended SV_Barycentrics and
+// SCORPI_SAMPLE_POSITIONS inputs of AnalyticTriangleCoverage.
 static bool AnalyticCoverageAvailable(hlsl::DxilModule &dm) {
   using namespace hlsl;
+  unsigned nextRow = 0;
   for (auto &e : dm.GetInputSignature().GetElements())
-    if (e->GetKind() == DXIL::SemanticKind::Barycentrics || e->GetKind() == DXIL::SemanticKind::InnerCoverage)
+    if (e->IsAllocated()) nextRow = std::max(nextRow, unsigned(e->GetStartRow()) + e->GetRows());
+  if (nextRow + 2 > 32) return false;
+  for (auto &e : dm.GetInputSignature().GetElements())
+    if (e->GetKind() == DXIL::SemanticKind::Barycentrics || e->GetKind() == DXIL::SemanticKind::InnerCoverage ||
+        !std::strcmp(e->GetName(), "SCORPI_SAMPLE_POSITIONS"))
       return false;
   for (auto &function : dm.GetModule()->functions())
     for (auto *user : function.users())
@@ -1583,7 +1591,12 @@ static bool AnalyticCoverageAvailable(hlsl::DxilModule &dm) {
 // pixel (measured: 0x7 and 0x8 for one fully covered pixel), and each
 // fragment's mask holds only its part. Edge samples follow the planes, not the
 // rasterizer's fill rule. Emitted at b's insertion point.
-static Value *AnalyticTriangleCoverage(hlsl::DxilModule &dm, IRBuilder<> &b, unsigned samples) {
+// passPositions: the sample positions come from an appended flat input,
+// SCORPI_SAMPLE_POSITIONS: one byte per sample (signed sixteenths from the
+// center, x low nibble, y high), byte s % 4 of word s / 4. The renderer
+// replaces that input with the render pass's positions (get_sample_position),
+// so programmed positions apply; otherwise the standard pattern is used.
+static Value *AnalyticTriangleCoverage(hlsl::DxilModule &dm, IRBuilder<> &b, unsigned samples, bool passPositions) {
   using namespace hlsl;
   using OpCode = DXIL::OpCode;
   auto *ops = dm.GetOP();
@@ -1597,6 +1610,16 @@ static Value *AnalyticTriangleCoverage(hlsl::DxilModule &dm, IRBuilder<> &b, uns
                       DXIL::InterpolationMode::LinearNoperspective, 1, 3, nextRow, 0);
   element->AppendSemanticIndex(0); element->SetKind(DXIL::SemanticKind::Barycentrics);
   const unsigned baryID = dm.GetInputSignature().AppendElement(std::move(element));
+  unsigned positionsID = 0;
+  const unsigned words = (samples + 3) / 4;
+  if (passPositions) {
+    auto positions = std::make_unique<DxilSignatureElement>(DXIL::SigPointKind::PSIn);
+    positions->Initialize("SCORPI_SAMPLE_POSITIONS", CompType::getI32(), DXIL::InterpolationMode::Constant, 1, words,
+                          nextRow + 1, 0);
+    positions->AppendSemanticIndex(0);
+    positions->SetKind(DXIL::SemanticKind::Arbitrary);
+    positionsID = dm.GetInputSignature().AppendElement(std::move(positions));
+  }
   auto opCall = [&](OpCode op, std::vector<Value *> args) {
     args.insert(args.begin(), b.getInt32(unsigned(op)));
     return b.CreateCall(ops->GetOpFunc(op, f32), args);
@@ -1608,12 +1631,23 @@ static Value *AnalyticTriangleCoverage(hlsl::DxilModule &dm, IRBuilder<> &b, uns
     dy[c] = opCall(OpCode::DerivFineY, {bary[c]});
   }
   const int8_t *pattern = StandardSamplePattern(samples);
+  Value *packed[4] = {};
+  for (unsigned w = 0; passPositions && w < words; ++w)
+    packed[w] = b.CreateCall(ops->GetOpFunc(OpCode::LoadInput, i32), {b.getInt32(unsigned(OpCode::LoadInput)),
+                             b.getInt32(positionsID), b.getInt32(0), b.getInt8(w), UndefValue::get(i32)});
   Value *coverage = b.getInt32(0);
   for (unsigned i = 0; i < samples; ++i) {
+    Value *ox = ConstantFP::get(f32, pattern[2 * i] / 16.0), *oy = ConstantFP::get(f32, pattern[2 * i + 1] / 16.0);
+    if (passPositions) {
+      auto *word = b.CreateShl(packed[i / 4], b.getInt32(24 - 8 * (i % 4)));
+      auto *sixteenth = ConstantFP::get(f32, 1.0 / 16.0);
+      ox = b.CreateFMul(b.CreateSIToFP(b.CreateAShr(b.CreateShl(word, b.getInt32(4)), b.getInt32(28)), f32), sixteenth);
+      oy = b.CreateFMul(b.CreateSIToFP(b.CreateAShr(word, b.getInt32(28)), f32), sixteenth);
+    }
     Value *inside = b.getTrue();
     for (unsigned c = 0; c < 3; ++c) {
-      auto *v = b.CreateFAdd(bary[c], b.CreateFMul(dx[c], ConstantFP::get(f32, pattern[2 * i] / 16.0)));
-      v = b.CreateFAdd(v, b.CreateFMul(dy[c], ConstantFP::get(f32, pattern[2 * i + 1] / 16.0)));
+      auto *v = b.CreateFAdd(bary[c], b.CreateFMul(dx[c], ox));
+      v = b.CreateFAdd(v, b.CreateFMul(dy[c], oy));
       inside = b.CreateAnd(inside, b.CreateFCmpOGE(v, ConstantFP::get(f32, 0.0)));
     }
     coverage = b.CreateOr(coverage, b.CreateSelect(inside, b.getInt32(1u << i), b.getInt32(0)));
@@ -1627,7 +1661,7 @@ bool PrepareForcedSpanPixelShader(hlsl::DxilModule &dm, unsigned samples, uint32
   auto fail = [&](const char *why) { error = why; return false; };
   const int8_t *pattern = StandardSamplePattern(samples);
   if (!dm.GetShaderModel()->IsPS() || !dm.GetEntryFunction() || !pattern)
-    return fail("forced span coverage requires a pixel shader and a standard pattern");
+    return fail("forced span coverage requires a pixel shader and 2, 4, 8 or 16 samples");
   const uint32_t allSamples = (1u << samples) - 1;
   sampleMask &= allSamples;
   const bool count = options & SCORPI_FORCED_SPAN_COUNT;
@@ -1658,19 +1692,22 @@ bool PrepareForcedSpanPixelShader(hlsl::DxilModule &dm, unsigned samples, uint32
         discards |= op == OpCode::Discard;
         calls.push_back(call);
       }
-  if (nextRow + 6 > 32) return fail("forced span inputs exceed the input rows");
+  if (nextRow + 7 > 32) return fail("forced span inputs exceed the input rows");
   // EDGES/GRADX/GRADY: float planes. SNAP 0/1: the vertices snapped to the
   // 1/256-pixel grid (x0 y0 x1 y1, x2 y2 valid), flat. PIXEL: the pixel
-  // center in target coordinates.
-  unsigned ids[6];
-  const struct { const char *name; unsigned index, cols; bool integer; DXIL::InterpolationMode mode; } inputs[6] = {
+  // center in target coordinates. PATTERN: the draw's sample positions, one
+  // byte per sample (signed sixteenths, x low nibble, y high), flat: the
+  // standard pattern or the one the application programmed.
+  unsigned ids[7];
+  const struct { const char *name; unsigned index, cols; bool integer; DXIL::InterpolationMode mode; } inputs[7] = {
       {"SCORPI_CR_EDGES", 0, 4, false, DXIL::InterpolationMode::LinearNoperspective},
       {"SCORPI_CR_GRADX", 0, 4, false, DXIL::InterpolationMode::Constant},
       {"SCORPI_CR_GRADY", 0, 4, false, DXIL::InterpolationMode::Constant},
       {"SCORPI_CR_SNAP", 0, 4, true, DXIL::InterpolationMode::Constant},
       {"SCORPI_CR_SNAP", 1, 4, true, DXIL::InterpolationMode::Constant},
-      {"SCORPI_CR_PIXEL", 0, 2, false, DXIL::InterpolationMode::LinearNoperspective}};
-  for (unsigned i = 0; i < 6; ++i) {
+      {"SCORPI_CR_PIXEL", 0, 2, false, DXIL::InterpolationMode::LinearNoperspective},
+      {"SCORPI_CR_PATTERN", 0, 4, true, DXIL::InterpolationMode::Constant}};
+  for (unsigned i = 0; i < 7; ++i) {
     auto element = std::make_unique<DxilSignatureElement>(DXIL::SigPointKind::PSIn);
     element->Initialize(inputs[i].name, inputs[i].integer ? CompType::getI32() : CompType::getF32(),
         inputs[i].mode, 1, inputs[i].cols, nextRow + i, 0);
@@ -1765,9 +1802,18 @@ bool PrepareForcedSpanPixelShader(hlsl::DxilModule &dm, unsigned samples, uint32
     };
     lineLit = b.CreateAnd(crossing, b.CreateNot(b.CreateAnd(inside(bu), inside(bv))));
   }
+  Value *positions[4];
+  for (unsigned c = 0; c < 4; ++c)
+    positions[c] = b.CreateCall(ops->GetOpFunc(OpCode::LoadInput, i32),
+        {b.getInt32(unsigned(OpCode::LoadInput)), b.getInt32(ids[6]), b.getInt32(0), b.getInt8(c), UndefValue::get(i32)});
   Value *coverage = b.getInt32(0);
   for (unsigned s = 0; s < samples; ++s) {
-    auto *ox = ConstantFP::get(f32, pattern[2 * s] / 16.0), *oy = ConstantFP::get(f32, pattern[2 * s + 1] / 16.0);
+    // Sample s: byte s % 4 of PATTERN word s / 4, two signed nibbles.
+    auto *word = b.CreateShl(positions[s / 4], b.getInt32(24 - 8 * (s % 4)));
+    auto *px = b.CreateAShr(b.CreateShl(word, b.getInt32(4)), b.getInt32(28));
+    auto *py = b.CreateAShr(word, b.getInt32(28));
+    auto *sixteenth = ConstantFP::get(f32, 1.0 / 16.0);
+    auto *ox = b.CreateFMul(b.CreateSIToFP(px, f32), sixteenth), *oy = b.CreateFMul(b.CreateSIToFP(py, f32), sixteenth);
     Value *inside = b.getTrue(), *depth = b.getTrue();
     for (unsigned c = 0; c < 4; ++c) {
       if (c == 3 && !(options & SCORPI_FORCED_SPAN_DEPTH_CLIP)) break;
@@ -1776,8 +1822,8 @@ bool PrepareForcedSpanPixelShader(hlsl::DxilModule &dm, unsigned samples, uint32
       else inside = b.CreateAnd(inside,
           b.CreateOr(b.CreateFCmpOGT(v, zero), b.CreateAnd(b.CreateFCmpOEQ(v, zero), topLeft[c])));
     }
-    auto *sx = wide(b.CreateAdd(pixel[0], b.getInt32(pattern[2 * s] * 16)));
-    auto *sy = wide(b.CreateAdd(pixel[1], b.getInt32(pattern[2 * s + 1] * 16)));
+    auto *sx = wide(b.CreateAdd(pixel[0], b.CreateMul(px, b.getInt32(16))));
+    auto *sy = wide(b.CreateAdd(pixel[1], b.CreateMul(py, b.getInt32(16))));
     Value *exact = nonDegenerate;
     for (unsigned i = 0; i < 3; ++i) {
       const unsigned j = (i + 1) % 3;
@@ -2006,7 +2052,7 @@ bool ElectPixelEffects(hlsl::DxilModule &dm, uint32_t outputMask, unsigned trian
           if (DxilOpOf(call) == OpCode::Coverage) reads.push_back(call);
     if (!reads.empty() || (writes && !sampleFrequency))
       analytic = conservative ? static_cast<Value *>(b.getInt32(((1u << triangleSamples) - 1) & conservativeMask))
-                              : AnalyticTriangleCoverage(dm, b, triangleSamples);
+                              : AnalyticTriangleCoverage(dm, b, triangleSamples, true);
     for (auto *call : reads) { call->replaceAllUsesWith(analytic); call->eraseFromParent(); }
   }
   if (writes && !sampleFrequency) {
