@@ -1,4 +1,5 @@
 #include "ScorpiTypedBuffers.h"
+#include "ScorpiRasterReplay.h"
 #include "dxc/DXIL/DxilModule.h"
 #include "dxc/DXIL/DxilOperations.h"
 #include "dxc/DXIL/DxilResource.h"
@@ -525,7 +526,14 @@ public:
     auto *query = cast<CallInst>(count->getAggregateOperand());
     // D3D11 can bind single-sample storage to a multisampled shader view.
     // The native texture query uses the shader's declared texture type.
-    count->replaceAllUsesWith(Word(query->getArgOperand(1), SCORPI_TEXTURE_SAMPLE_COUNT_WORD));
+    Value *samples = Word(query->getArgOperand(1), SCORPI_TEXTURE_SAMPLE_COUNT_WORD);
+    const auto *mip = dyn_cast<ConstantInt>(query->getArgOperand(2));
+    // The center flag stays in a pattern query: no standard pattern matches it.
+    if (!mip || !mip->equalsInt(scorpi::SamplePatternQuery)) {
+      IRBuilder<> b(count);
+      samples = b.CreateAnd(samples, b.getInt32(~SCORPI_TEXTURE_CENTER_SAMPLES));
+    }
+    count->replaceAllUsesWith(samples);
     count->eraseFromParent();
   }
 

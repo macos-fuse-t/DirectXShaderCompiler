@@ -753,6 +753,8 @@ ScorpiLowerTextureLayouts(const void *code, size_t size, int split_msaa8,
 #define SCORPI_SHADER_NATIVE_VIEW_RELATIVE_TYPED_BUFFERS 16384u
 // For texture views. Buffer views use this word for sparse data.
 #define SCORPI_TEXTURE_SAMPLE_COUNT_WORD 6u
+// Set in that word when every sample lies at the pixel center.
+#define SCORPI_TEXTURE_CENTER_SAMPLES (1u << 31)
 // The renderer has verified native 8-bit spatial border-filter precision on
 // this device. Enable the linear SampleLevel border-correction fast path.
 #define SCORPI_SHADER_NATIVE_LINEAR_BORDER 256u

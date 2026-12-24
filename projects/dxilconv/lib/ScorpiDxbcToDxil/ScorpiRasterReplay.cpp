@@ -423,6 +423,19 @@ bool PrepareMsaa8TextureLoads(hlsl::DxilModule &dm, std::string &error,
     } else if (op == OpCode::GetDimensions) {
       auto *native = cast<CallInst>(call->clone());
       native->insertBefore(call);
+      const auto *mip = dyn_cast<ConstantInt>(call->getArgOperand(2));
+      if (mip && mip->equalsInt(SamplePatternQuery)) {
+        // Only the storage has four samples: the view lowering may still
+        // replace this count by the logical one, zero for a null descriptor.
+        b.SetInsertPoint(call);
+        auto *stored = b.CreateExtractValue(native, 3);
+        auto *count = b.CreateSelect(b.CreateICmpEQ(stored, b.getInt32(4)),
+                                     b.getInt32(8), stored);
+        call->replaceAllUsesWith(b.CreateInsertValue(
+            UndefValue::get(call->getType()), count, 3));
+        call->eraseFromParent();
+        continue;
+      }
       auto *dims = b.CreateInsertValue(UndefValue::get(call->getType()),
                                        b.getInt32(8), 3);
       Value *result = dims;

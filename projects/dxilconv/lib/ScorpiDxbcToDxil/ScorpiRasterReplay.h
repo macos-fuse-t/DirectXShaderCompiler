@@ -35,6 +35,9 @@ bool LowerLogicOp(hlsl::DxilModule &module, uint32_t registerSpace,
     uint32_t operation, const uint8_t componentBits[8][4], std::string &error);
 bool LowerAlphaToCoverage(hlsl::DxilModule &module, uint32_t sampleCount,
                          std::string &error, bool &changed);
+// Mip operand, unused for multisampled textures, of a GetDimensions call whose
+// sample count selects a sample pattern instead of being the shader's own.
+constexpr uint32_t SamplePatternQuery = UINT32_MAX;
 bool PrepareMsaa8TextureLoads(hlsl::DxilModule &module, std::string &error, bool &changed,
     const ScorpiSamplingRequirement *policy = nullptr, size_t policy_count = 0);
 // Adds a private cbuffer b0, raw SRV t0 and visibility UAV u1 in registerSpace. The caller must

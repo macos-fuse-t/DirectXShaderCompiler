@@ -3209,7 +3209,9 @@ bool LowerProgrammableGatherOffsets(hlsl::DxilModule &dm) {
 
 // D3D reads (0, 0) for an unbound resource or a sample index outside the
 // resource's count; MSC's lowering returns a pattern position for both. Read
-// the count from the resource, which is zero for a null descriptor.
+// the count from the resource, which is zero for a null descriptor. The view
+// lowering replaces this query by the descriptor's sample-count word, whose
+// center flag matches no standard pattern.
 bool LowerTextureSamplePositions(hlsl::DxilModule &dm) {
   std::vector<llvm::CallInst *> calls;
   for (auto &function : dm.GetModule()->functions()) for (auto &block : function)
@@ -3224,7 +3226,7 @@ bool LowerTextureSamplePositions(hlsl::DxilModule &dm) {
   for (auto *call : calls) {
     llvm::IRBuilder<> b(call);
     auto *dimensions = b.CreateCall(dm.GetOP()->GetOpFunc(hlsl::DXIL::OpCode::GetDimensions, b.getVoidTy()),
-        {b.getInt32(unsigned(hlsl::DXIL::OpCode::GetDimensions)), call->getArgOperand(1), b.getInt32(0)});
+        {b.getInt32(unsigned(hlsl::DXIL::OpCode::GetDimensions)), call->getArgOperand(1), b.getInt32(scorpi::SamplePatternQuery)});
     auto *count = b.CreateExtractValue(dimensions, {3});
     llvm::Value *axes[2];
     for (unsigned axis = 0; axis < 2; ++axis)
@@ -3931,7 +3933,9 @@ extern "C" int ScorpiLowerTextureLayouts(const void *code, size_t size, int spli
     bool changed = LowerTextureSamplePositions(*dm);
     if (split_msaa8) {
       std::string message;
-      if (!scorpi::PrepareMsaa8TextureLoads(*dm,message,changed,policy,policy_count)) throw std::runtime_error(message);
+      bool split = false;
+      if (!scorpi::PrepareMsaa8TextureLoads(*dm,message,split,policy,policy_count)) throw std::runtime_error(message);
+      changed |= split;
     }
     changed |= LowerSingleSampleTextureViews(*dm, policy, policy_count);
     changed |= LowerProgrammableGatherOffsets(*dm);
