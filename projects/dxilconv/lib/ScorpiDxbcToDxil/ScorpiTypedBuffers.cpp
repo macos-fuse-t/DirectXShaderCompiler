@@ -87,6 +87,21 @@ static bool IsSamplingOpcode(OpCode op) {
       Gather(op) || Comparison(op);
 }
 
+// Components of the sampled color, and so of its border, that the shader uses.
+// A gather selects its component and a comparison replaces the color; treat
+// both, and any use of the whole result, as using every component.
+static uint32_t SampledBorderComponents(CallInst *call, OpCode op) {
+  if (Gather(op) || Comparison(op)) return SCORPI_SAMPLING_BORDER_COMPONENTS;
+  uint32_t components = 0;
+  for (auto *user : call->users()) {
+    auto *extract = dyn_cast<ExtractValueInst>(user);
+    if (!extract || extract->getNumIndices() != 1) return SCORPI_SAMPLING_BORDER_COMPONENTS;
+    const unsigned component = *extract->idx_begin();
+    if (component < 4 && !extract->use_empty()) components |= SCORPI_SAMPLING_BORDER_RED << component;
+  }
+  return components;
+}
+
 static bool HasFixedBinding(DxilModule &dm, Value *value, ResourceClass expected) {
   auto *handle = dyn_cast<CallInst>(value);
   if (Opcode(handle) == OpCode::AnnotateHandle)
@@ -3059,6 +3074,7 @@ uint32_t ScorpiSamplerRequirements(DxilModule &dm, bool reflectOffsetTextures) {
   for (auto &function : *dm.GetModule()) for (auto &block : function) for (auto &instruction : block) {
     auto *call = dyn_cast<CallInst>(&instruction);
     const auto op = Opcode(call);
+    if (IsSamplingOpcode(op)) requirements |= SampledBorderComponents(call, op);
     if (op == OpCode::SampleCmpLevelZero)
       requirements |= SCORPI_SAMPLING_COMPARISON_ZERO_LOD | SCORPI_SAMPLING_COMPARISON_LEVEL_SOFTWARE;
     if ((op == OpCode::SampleCmp || op == OpCode::SampleCmpLevelZero) &&

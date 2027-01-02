@@ -714,6 +714,14 @@ ScorpiLowerTextureLayouts(const void *code, size_t size, int split_msaa8,
 #define SCORPI_SAMPLING_CUBE_COMPARE_MIP0_FILTER \
   (SCORPI_SAMPLING_CUBE_COMPARE_MIP0_POINT | SCORPI_SAMPLING_CUBE_COMPARE_MIP0_LINEAR)
 #define SCORPI_SAMPLING_CUBE_COMPARE_SINGLE_MIP 8388608u
+// RGBA components, as four bits from RED up. A custom-border sampler sets those
+// whose border differs from the transparent black of its native sampler; shader
+// reflection sets those that any sampling result uses. Disjoint sets make the
+// native sampler exact.
+#define SCORPI_SAMPLING_BORDER_RED 16777216u
+#define SCORPI_SAMPLING_BORDER_COMPONENTS (15u * SCORPI_SAMPLING_BORDER_RED)
+// A view that moves texture components, and with them the border's.
+#define SCORPI_SAMPLING_COMPONENT_SWIZZLE 268435456u
 // Reflection marker for an offset sample without a fixed, recognized SRV.
 #define SCORPI_REFLECTION_UNKNOWN_OFFSET_TEXTURE 0x80000000u
 #define SCORPI_SAMPLER_SPECIALIZATION_REQUIREMENTS \
